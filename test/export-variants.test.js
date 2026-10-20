@@ -4,7 +4,7 @@ import {
   listCampaignExportTargets,
   buildCampaignExportFiles,
   buildDebugExportFiles,
-  buildMbIcTldExportFiles,
+  buildAmProspectExportFiles,
   buildAllThreePExportFiles,
   buildCampaignAiExportBundle,
   buildCampaignAiMetadataFiles,
@@ -29,14 +29,14 @@ function test(name, fn) {
 
 console.log('\nexport-variants');
 
-test('OMG campaign gets HF + MB-ic + MB-tld + 12 3P', () => {
+test('OMG campaign gets HF + AM-ic + AM-tld + 12 3P', () => {
   const c = createCampaign({ slug: 'test', sourceId: 'omg', sourceKind: 'client' });
   c.base.bodyHtml = '<p>Body</p>';
   c.base.subjects = [{ id: 's1', text: 'Subj', source: 'extracted' }];
   const targets = listCampaignExportTargets(c);
   assert.equal(targets.filter((t) => t.variantKey === 'HF').length, 1);
   assert.equal(targets.filter((t) => t.variantKey === 'OHF').length, 0);
-  assert.equal(targets.filter((t) => t.variantKey === 'MB').length, 2);
+  assert.equal(targets.filter((t) => t.variantKey === 'AM').length, 2);
   assert.equal(targets.filter((t) => t.variantKey === '3P').length, 12);
   assert.equal(targets.length, 15);
 });
@@ -55,8 +55,8 @@ test('buildCampaignExportFiles renders each suffix', () => {
   const files = buildCampaignExportFiles(c);
   assert.equal(files.length, 15);
   assert.ok(files.some((f) => f.name === 'omg-fox-hf.html' && f.content.includes('Test body')));
-  assert.ok(files.some((f) => f.name === 'omg-fox-mb-ic.html'));
-  assert.ok(files.some((f) => f.name === 'omg-fox-mb-tld.html'));
+  assert.ok(files.some((f) => f.name === 'omg-fox-am-setlist.html'));
+  assert.ok(files.some((f) => f.name === 'omg-fox-am-bside.html'));
   assert.ok(files.some((f) => f.name === 'omg-fox-3p-bmd.html'));
 });
 
@@ -69,15 +69,15 @@ test('exportManifestSummary counts slices', () => {
   assert.equal(s.total, 16);
 });
 
-test('buildMbIcTldExportFiles returns IC and TLD only', () => {
+test('buildAmProspectExportFiles returns IC and TLD only', () => {
   const c = createCampaign({ slug: 'fox', sourceId: 'omg', sourceKind: 'client' });
   c.base.bodyHtml = '<p>Test body</p>';
   c.base.greeting = 'Patriot';
   c.base.subjects = [{ id: 's1', text: 'Hello', source: 'extracted' }];
-  const files = buildMbIcTldExportFiles(c);
+  const files = buildAmProspectExportFiles(c);
   assert.equal(files.length, 2);
-  assert.ok(files.some((f) => f.name === 'omg-fox-mb-ic.html'));
-  assert.ok(files.some((f) => f.name === 'omg-fox-mb-tld.html'));
+  assert.ok(files.some((f) => f.name === 'omg-fox-am-setlist.html'));
+  assert.ok(files.some((f) => f.name === 'omg-fox-am-bside.html'));
   assert.ok(files.every((f) => f.content.includes('[FirstName')));
 });
 
@@ -138,10 +138,10 @@ test('buildDebugExportFiles emits one of each variant plus debug.json', () => {
   c.base.bodyHtml = '<p>Test body</p>';
   c.base.subjects = [{ id: 's1', text: 'Hello', source: 'extracted' }];
   const files = buildDebugExportFiles(c);
-  assert.equal(files.length, 5); // hf, mb-ic, mb-tld, 1×3p, debug.json
+  assert.equal(files.length, 5); // hf, am-setlist, am-bside, 1×3p, debug.json
   assert.ok(files.some((f) => f.name === 'omg-fox-hf.html'));
-  assert.ok(files.some((f) => f.name === 'omg-fox-mb-ic.html'));
-  assert.ok(files.some((f) => f.name === 'omg-fox-mb-tld.html'));
+  assert.ok(files.some((f) => f.name === 'omg-fox-am-setlist.html'));
+  assert.ok(files.some((f) => f.name === 'omg-fox-am-bside.html'));
   assert.ok(files.some((f) => f.name.endsWith('-debug.json')));
   assert.ok(!files.some((f) => f.name.includes('3p-bmd'))); // not full 11×3P
 });

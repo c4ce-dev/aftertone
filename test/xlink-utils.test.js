@@ -31,11 +31,11 @@ test('syncXlinkAmountsFromText upgrades xlinkx when label has $100', () => {
   assert.match(syncXlinkAmountsFromText(html), /href="xlink100x"/);
 });
 
-test('yellow button with $50 in label resolves to amount=50 on MB IC', () => {
+test('yellow button with $50 in label resolves to amount=50 on AM Setlist', () => {
   const c = createCampaign({ slug: 'amt-test', sourceId: 'lg', sourceKind: 'client' });
   c.base.bodyHtml =
     '<p>▶ CHIP IN $50 RIGHT NOW TO FUND THE NEXT MOTION IN THE NEXT CASE</p>';
-  const html = render(c, 'MB', { destId: 'ic', includeFullDocument: false });
+  const html = render(c, 'AM', { destId: 'ic', includeFullDocument: false });
   assert.match(html, /utm_medium=ic/);
   assert.match(html, /amount=50/);
   assert.doesNotMatch(html, /amount=35[^0-9]/);

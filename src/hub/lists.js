@@ -1,185 +1,185 @@
-// src/hub/lists.js
+// Lists Aftertone can target.
 //
-// Lists registry — every email list the system can target.
+//   kind: 'house'    — owned by an artist (their fans)
+//   kind: 'prospect' — owned by Aftertone Media (Setlist, B-Side)
 //
-// Two kinds:
-//   kind: 'house'    — owned by a client (their subscribers)
-//   kind: 'prospect' — owned by Media Bridge (IC, TLD)
-//
-// The kind drives downstream behavior:
-//   - Push: house lists go to client's platform; prospect to MB's
-//   - Editor: prospect lists get a sponsor bar header in the email
-//   - Routing: HF/OHF target houses, MB/3P target prospects (typically;
-//     anything-anywhere is allowed, see schema.labelFor for the rules)
+// Prospect lists get a sponsor bar. Routing labels come from schema.labelFor.
+
+import { buildMailingFooterHtml, mailingAddressLines } from './clients.js';
+
+function houseList(artistId, displayName, shortCode) {
+  return {
+    id: `${artistId}_hf`,
+    displayName,
+    shortCode,
+    kind: 'house',
+    owner: artistId,
+    platforms: { sendy: `${artistId}-housefile` },
+  };
+}
+
+function sponsorBar(listName) {
+  return (
+    '<table border="0" cellpadding="0" cellspacing="0" style="border-collapse:collapse;table-layout:fixed;max-width:600px;width:100%;background:#ffffff;" width="100%"><tbody>' +
+    '<tr><td style="padding:14px 4% 8px;text-align:center;font-family:Helvetica,Arial,sans-serif;font-size:22px;letter-spacing:0.12em;font-weight:700;color:#111;">' +
+    listName +
+    '</td></tr>' +
+    '<tr><td style="padding:0 4% 8px;font-family:Georgia,serif;font-size:15px;line-height:20px;color:#2c2c2c;text-align:center;">' +
+    '<hr style="margin:8px 0;">Please read the update below from our partner, ${sponsorClientName}.<hr style="margin:8px 0 4px;">' +
+    '</td></tr></tbody></table>'
+  );
+}
+
+function prospectListId(listKey) {
+  if (listKey === 'tld') return 'bside';
+  if (listKey === 'ic') return 'setlist';
+  return listKey;
+}
+
+/** Compact Frutiger-Aero orb used in Sponsored destination pills. */
+const LIST_MARK_ICON_HTML = {
+  setlist:
+    '<svg class="list-mark-svg" viewBox="0 0 32 32" width="22" height="22" aria-hidden="true" focusable="false">' +
+    '<defs><radialGradient id="at-sl-orb" cx="32%" cy="28%" r="72%">' +
+    '<stop offset="0" stop-color="#f4ffff"/><stop offset=".38" stop-color="#7fe0ff"/><stop offset="1" stop-color="#1a78c4"/>' +
+    '</radialGradient></defs>' +
+    '<circle cx="16" cy="16" r="14.2" fill="url(#at-sl-orb)" stroke="#fff" stroke-width="1.6"/>' +
+    '<polygon points="13,10.5 23,16 13,21.5" fill="#fff"/>' +
+    '</svg>',
+  bside:
+    '<svg class="list-mark-svg" viewBox="0 0 32 32" width="22" height="22" aria-hidden="true" focusable="false">' +
+    '<defs><radialGradient id="at-bs-orb" cx="34%" cy="26%" r="74%">' +
+    '<stop offset="0" stop-color="#f6e9ff"/><stop offset=".4" stop-color="#b48be8"/><stop offset="1" stop-color="#5a3a8a"/>' +
+    '</radialGradient></defs>' +
+    '<circle cx="16" cy="16" r="14.2" fill="url(#at-bs-orb)" stroke="#fff" stroke-width="1.6"/>' +
+    '<circle cx="16" cy="16" r="8.2" fill="none" stroke="rgba(255,255,255,.55)" stroke-width="1.1"/>' +
+    '<circle cx="16" cy="16" r="3.1" fill="#f7eefc" stroke="#7a58ad" stroke-width="1"/>' +
+    '</svg>',
+  backstage:
+    '<svg class="list-mark-svg" viewBox="0 0 32 32" width="22" height="22" aria-hidden="true" focusable="false">' +
+    '<defs><radialGradient id="at-bk-orb" cx="30%" cy="24%" r="76%">' +
+    '<stop offset="0" stop-color="#fff4e4"/><stop offset=".42" stop-color="#ffb070"/><stop offset="1" stop-color="#c45a1a"/>' +
+    '</radialGradient></defs>' +
+    '<circle cx="16" cy="16" r="14.2" fill="url(#at-bk-orb)" stroke="#fff" stroke-width="1.6"/>' +
+    '<path d="M16 8.2 L19.4 14.4 26.2 15.2 21.1 19.8 22.5 26.4 16 23.2 9.5 26.4 10.9 19.8 5.8 15.2 12.6 14.4 Z" fill="#fff8ee"/>' +
+    '</svg>',
+};
+
+function listHeaderWordmark(word, color, icon) {
+  return (
+    '<table role="presentation" border="0" cellpadding="0" cellspacing="0" align="center" style="border-collapse:collapse;margin:0 auto;">' +
+    '<tr>' +
+    '<td valign="middle" style="padding:0 10px 0 0;">' +
+    '<div style="width:34px;height:34px;border-radius:17px;background:' + color +
+    ';box-shadow:0 0 0 2px #ffffff, 0 6px 14px rgba(20,70,120,0.22);overflow:hidden;">' +
+    icon.replace(/width="22" height="22"/, 'width="34" height="34"') +
+    '</div></td>' +
+    '<td valign="middle" style="font-family:Helvetica,Arial,sans-serif;font-size:18px;letter-spacing:0.16em;font-weight:700;color:' +
+    color + ';text-align:left;white-space:nowrap;">' + word + '</td>' +
+    '</tr></table>'
+  );
+}
+
+const LIST_HEADER_LOGO_HTML = {
+  setlist: listHeaderWordmark('THE SETLIST', '#1f8fd8', LIST_MARK_ICON_HTML.setlist),
+  bside: listHeaderWordmark('B-SIDE', '#6b4e9b', LIST_MARK_ICON_HTML.bside),
+  backstage: listHeaderWordmark('BACKSTAGE', '#c45a1a', LIST_MARK_ICON_HTML.backstage),
+};
+
+/** Email-safe inline wordmark for sponsored wraps (no image paths). */
+export function sponsoredListHeaderLogo(listKey) {
+  const id = prospectListId(listKey);
+  return LIST_HEADER_LOGO_HTML[id] || LIST_HEADER_LOGO_HTML.setlist;
+}
+
+/** Compact SVG mark for Sponsored destination pills. */
+export function sponsoredListMarkIcon(listKey) {
+  const id = prospectListId(listKey);
+  return LIST_MARK_ICON_HTML[id] || LIST_MARK_ICON_HTML.setlist;
+}
 
 export const LISTS = {
-  // --- House lists (one per client) ---
+  mira_hf: houseList('mira', 'Mira Vale House File', 'mira-hf'),
+  redline_hf: houseList('redline', 'Redline Saints House File', 'redline-hf'),
+  glass_hf: houseList('glass', 'Glass Harbor House File', 'glass-hf'),
+  nightschool_hf: houseList('nightschool', 'Night School House File', 'ns-hf'),
+  lowvolt_hf: houseList('lowvolt', 'Low Voltage House File', 'lv-hf'),
 
-  omg_hf: {
-    id: 'omg_hf',
-    displayName: 'OMG House File',
-    shortCode: 'omg-hf',
-    kind: 'house',
-    owner: 'omg',
-    platforms: { sendy: 'omg-housefile', mautic: 'omg-housefile' },
-    estimatedSize: null, // fill in real numbers when known
-  },
-  alf_hf: {
-    id: 'alf_hf',
-    displayName: 'American Liberty Fund House File',
-    shortCode: 'alf-hf',
-    kind: 'house',
-    owner: 'alf',
-    platforms: { sendy: 'alf-housefile' },
-  },
-  lg_hf: {
-    id: 'lg_hf',
-    displayName: 'Liberty Guard House File',
-    shortCode: 'lg-hf',
-    kind: 'house',
-    owner: 'lg',
-    platforms: { sendy: 'liberty-guard-housefile' },
-  },
-  mfa_hf: {
-    id: 'mfa_hf',
-    displayName: 'Moms for America House File',
-    shortCode: 'mfa-hf',
-    kind: 'house',
-    owner: 'mfa',
-    platforms: { sendy: 'mfa-housefile' },
-  },
-  ll_hf: {
-    id: 'll_hf',
-    displayName: 'Loomered House File',
-    shortCode: 'll-hf',
-    kind: 'house',
-    owner: 'll',
-    platforms: { sendy: 'loomered-housefile' },
-  },
-  lg_omg_hf: {
-    id: 'lg_omg_hf',
-    displayName: 'Liberty Guard — OMG House File',
-    shortCode: 'lg-omg-hf',
-    kind: 'house',
-    owner: 'lg_omg',
-    platforms: { sendy: 'lg-omg-housefile' },
-  },
-  nclu_hf: {
-    id: 'nclu_hf',
-    displayName: 'NCLU House File',
-    shortCode: 'nclu-hf',
-    kind: 'house',
-    owner: 'nclu',
-    platforms: { sendy: 'nclu-housefile' },
-  },
-  hostem_hf: {
-    id: 'hostem_hf',
-    displayName: 'Project Hostem House File',
-    shortCode: 'hostem-hf',
-    kind: 'house',
-    owner: 'hostem',
-    platforms: { sendy: 'hostem-housefile' },
-  },
-  fw_hf: {
-    id: 'fw_hf',
-    displayName: 'Freedom Watch House File',
-    shortCode: 'fw-hf',
-    kind: 'house',
-    owner: 'fw',
-    // Verified against LiberSend 2026-08-14 (brand id 10) — see
-    // SENDY_LISTS['fw-housefile'] in src/hub/sendy.js.
-    platforms: { sendy: 'fw-housefile' },
-  },
-
-  // --- Prospect lists (Media Bridge owns) ---
-
-  ic: {
-    id: 'ic',
-    displayName: 'Independent Citizen',
-    shortCode: 'IC',
+  setlist: {
+    id: 'setlist',
+    displayName: 'The Setlist',
+    shortCode: 'SETLIST',
     kind: 'prospect',
-    owner: 'mb',
-    platforms: { sendy: 'independent-citizen', mautic: 'independent-citizen' },
-    sponsorBarTemplate: 'ic_sponsored',
-    // Full sponsor bar HTML (the "list header" — wordmark + "Please read from sponsor X")
-    // ${sponsorClientName} placeholder gets swapped at render time with the
-    // creative client's display name (e.g. "O'Keefe Media Group").
-    sponsorBarHtml:
-      '<table border="0" cellpadding="0" cellspacing="0" style="border-collapse:collapse;table-layout:fixed;max-width:600px;width:100%;background:#ffffff;" width="100%"><tbody>' +
-      '<tr><td style="padding:14px 4% 8px;text-align:center;">' +
-      '<a href="${headerHref}"><img alt="Independent Citizen" src="https://eimagesrv.com/email/ic/IC_wordmark-main.png" width="300" style="vertical-align:top;max-width:100%;height:auto;border:0;outline:none;display:inline-block;"></a>' +
-      '</td></tr>' +
-      '<tr><td style="padding:0 4% 4px;font-family:Palatino,serif;font-size:16px;line-height:20px;color:#2c2c2c;text-align:center;">' +
-      '<hr style="margin:8px 0;">Please read the update below from our sponsor, ${sponsorClientName}.<hr style="margin:8px 0 4px;">' +
-      '</td></tr></tbody></table>',
-    // Full bottom footer HTML for emails sent to IC.
-    footerHtml:
-      '<table align="center" border="0" cellpadding="0" cellspacing="0" style="border-collapse:collapse;width:100%;" width="100%"><tbody>' +
-      '<tr><td style="padding:20px;font-family:\'Helvetica Neue\',Helvetica,Arial,sans-serif;background-color:#ffffff;font-size:12px;line-height:23px;color:#000000;text-align:left;">' +
-      '<center><hr><br>' +
-      '&copy; 2026 Independent Citizen<br>11300 Astarita Ave<br>Partlow, VA 22534<br>' +
-      'Material Connection Disclosure: The sender of this email may receive compensation for the advertising contained in this message. ' +
-      'Any products or services offered by sponsors or advertisers have not been evaluated by Independent Citizen and as such no warranty or claims are made.<br><br>' +
-      '<strong>To opt-out of marketing emails like these, please unsubscribe below.</strong><br>' +
-      '<a href="[unsubscribe]" style="text-decoration:underline;color:#4230fe;">Unsubscribe</a><br>' +
-      '<a href="[webversion]" style="text-decoration:underline;color:#4230fe;">View Web Version</a>' +
-      '</center></td></tr></tbody></table>',
-    addressFooter: '© 2026 Independent Citizen · Partlow, VA',
+    owner: 'am',
+    platforms: { sendy: 'the-setlist' },
+    sponsorBarTemplate: 'setlist_sponsored',
+    sponsorBarHtml: sponsorBar('THE SETLIST'),
+    footerHtml: buildMailingFooterHtml({
+      organization: 'The Setlist',
+      addressLines: mailingAddressLines('The Setlist', 'New York, NY 10013'),
+      notice: 'This message may include paid partner creative. Aftertone does not endorse products mentioned.',
+      linkColor: '#1f8fd8',
+    }),
+    addressFooter: '© 2026 The Setlist · Aftertone Media',
   },
-  tld: {
-    id: 'tld',
-    displayName: 'The Liberty Dispatch',
-    shortCode: 'TLD',
+  bside: {
+    id: 'bside',
+    displayName: 'B-Side',
+    shortCode: 'BSIDE',
     kind: 'prospect',
-    owner: 'mb',
-    platforms: { sendy: 'the-liberty-dispatch', mautic: 'the-liberty-dispatch' },
-    sponsorBarTemplate: 'tld_sponsored',
-    sponsorBarHtml:
-      '<table border="0" cellpadding="0" cellspacing="0" style="border-collapse:collapse;table-layout:fixed;max-width:600px;width:100%;background:#ffffff;" width="100%"><tbody>' +
-      '<tr><td style="padding:14px 4% 8px;text-align:center;">' +
-      '<a href="${headerHref}"><img alt="The Liberty Dispatch" src="https://eimagesrv.com/email/tld/TLD-Logo-v2.png" width="300" style="vertical-align:top;max-width:100%;height:auto;border:0;outline:none;display:inline-block;"></a>' +
-      '</td></tr>' +
-      '<tr><td style="padding:0 4% 4px;font-family:Palatino,serif;font-size:16px;line-height:20px;color:#2c2c2c;text-align:center;">' +
-      '<hr style="margin:8px 0;">Please read the update below from our sponsor, ${sponsorClientName}.<hr style="margin:8px 0 4px;">' +
-      '</td></tr></tbody></table>',
-    footerHtml:
-      '<table align="center" border="0" cellpadding="0" cellspacing="0" style="border-collapse:collapse;width:100%;" width="100%"><tbody>' +
-      '<tr><td style="padding:20px;font-family:\'Helvetica Neue\',Helvetica,Arial,sans-serif;background-color:#292c34;font-size:12px;line-height:23px;color:#ffffff;text-align:left;">' +
-      '<center><hr><br>' +
-      '&copy; 2026 The Liberty Dispatch<br>11300 Astarita Ave<br>Partlow, VA 22534<br>' +
-      'Material Connection Disclosure: The sender of this email may receive compensation for the advertising contained in this message. ' +
-      'Any products or services offered by sponsors or advertisers have not been evaluated by The Liberty Dispatch and as such no warranty or claims are made.<br><br>' +
-      '<strong>To opt-out of marketing emails like these, please unsubscribe below.</strong><br>' +
-      '<a href="[unsubscribe]" style="text-decoration:underline;color:hsl(220,100%,70%);">Unsubscribe</a><br>' +
-      '<a href="[webversion]" style="text-decoration:underline;color:hsl(220,100%,70%);">View Web Version</a>' +
-      '</center></td></tr></tbody></table>',
-    addressFooter: '© 2026 The Liberty Dispatch · Partlow, VA',
+    owner: 'am',
+    platforms: { sendy: 'b-side' },
+    sponsorBarTemplate: 'bside_sponsored',
+    sponsorBarHtml: sponsorBar('B-SIDE'),
+    footerHtml: buildMailingFooterHtml({
+      organization: 'B-Side',
+      addressLines: mailingAddressLines('B-Side', 'New York, NY 10013'),
+      notice: 'This message may include paid partner creative. Aftertone does not endorse products mentioned.',
+      linkColor: '#6b4e9b',
+      background: '#292c34',
+      color: '#f3e6d8',
+    }),
+    addressFooter: '© 2026 B-Side · Aftertone Media',
+  },
+  backstage: {
+    id: 'backstage',
+    displayName: 'Backstage',
+    shortCode: 'BACKSTAGE',
+    kind: 'prospect',
+    owner: 'am',
+    platforms: { sendy: 'backstage' },
+    sponsorBarTemplate: 'backstage_sponsored',
+    sponsorBarHtml: sponsorBar('BACKSTAGE'),
+    footerHtml: buildMailingFooterHtml({
+      organization: 'Backstage',
+      addressLines: mailingAddressLines('Backstage', 'New York, NY 10013'),
+      notice: 'This message may include paid partner creative. Aftertone does not endorse products mentioned.',
+      linkColor: '#ffb070',
+      background: '#2a1810',
+      color: '#f3e6d8',
+    }),
+    addressFooter: '© 2026 Backstage · Aftertone Media',
   },
 };
 
-/** Get list by id */
+export const DISTRIBUTION_DESTINATIONS = ['setlist', 'bside', 'backstage'];
+
 export function getList(id) {
   return LISTS[id];
 }
 
-/** All list ids */
 export function allListIds() {
   return Object.keys(LISTS);
 }
 
-/** Filter lists by kind */
 export function listsByKind(kind) {
   return Object.values(LISTS).filter((l) => l.kind === kind);
 }
 
-/** Get the house list for a client */
 export function houseListForClient(clientId) {
-  return Object.values(LISTS).find(
-    (l) => l.kind === 'house' && l.owner === clientId,
-  );
+  return Object.values(LISTS).find((l) => l.kind === 'house' && l.owner === clientId);
 }
 
-/** Get all prospect lists (IC, TLD, future) */
 export function prospectLists() {
   return listsByKind('prospect');
 }

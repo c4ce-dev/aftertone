@@ -1,4 +1,5 @@
 node_modules/
+public/
 .env
 .DS_Store
 *.log
@@ -8,3 +9,4 @@ debug zips/
 
 .env.*
 !.env.example
+.vercel

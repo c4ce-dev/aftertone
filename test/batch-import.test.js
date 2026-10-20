@@ -127,7 +127,7 @@ const EXTRACTION = {
   youtubeUrl: '',
 };
 
-test('builds a campaign with HF + MB variants and the extraction applied', () => {
+test('builds a campaign with HF + AM variants and the extraction applied', () => {
   const { campaign } = buildCampaignFromExtraction({
     slug: 'big-murkowski',
     sourceId: 'omg',
@@ -136,9 +136,9 @@ test('builds a campaign with HF + MB variants and the extraction applied', () =>
   });
   assert.equal(campaign.slug, 'big-murkowski');
   assert.equal(campaign.sourceId, 'omg');
-  assert.deepEqual(campaign.lpConfig.listCodes, ['HF', 'MB']);
+  assert.deepEqual(campaign.lpConfig.listCodes, ['HF', 'AM']);
   assert.ok(campaign.variants.HF, 'HF variant');
-  assert.ok(campaign.variants.MB, 'MB variant');
+  assert.ok(campaign.variants.AM, 'AM variant');
   assert.equal(campaign.variants.OHF, undefined, 'no OHF for a plain OMG campaign');
   assert.equal(campaign.base.subjects.length, 2);
   assert.equal(campaign.meta.sourceDocName, 'Big Murkowski.docx');
@@ -152,7 +152,7 @@ test('lg_omg gets the OHF cross-house variant', () => {
     sourceId: 'lg_omg',
     extraction: EXTRACTION,
   });
-  assert.deepEqual(campaign.lpConfig.listCodes, ['HF', 'OHF', 'MB']);
+  assert.deepEqual(campaign.lpConfig.listCodes, ['HF', 'OHF', 'AM']);
   assert.ok(campaign.variants.OHF, 'OHF variant is created for lg_omg');
 });
 

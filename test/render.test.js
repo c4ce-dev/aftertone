@@ -22,6 +22,7 @@ import {
   buildSignatureTextLines,
   resolveEffectiveClientSignature,
   resolveSignatureBlockLine,
+  resolveHeaderHref,
   splitBodyAroundRoadblocks,
 } from '../src/campaign/render.js';
 import { CLIENTS } from '../src/hub/clients.js';
@@ -128,9 +129,9 @@ describe('render() — sponsor bar logic', () => {
     assert.ok(!html.includes('TLD-Logo-v2.png'));
   });
 
-  test('MB (prospect dest) INCLUDES list-specific sponsor bar with client name', () => {
+  test('AM (prospect dest) INCLUDES list-specific sponsor bar with client name', () => {
     const c = makeCampaign();
-    const html = render(c, 'MB'); // default dest 'ic'
+    const html = render(c, 'AM'); // default dest 'ic'
     // IC's sponsor bar shows the IC wordmark and "Please read… from our sponsor, X"
     assert.ok(html.includes('IC_wordmark-main.png'));
     assert.match(html, /from our sponsor, O'Keefe Media Group/);
@@ -154,14 +155,24 @@ describe('render() — sponsor bar logic', () => {
     assert.ok(html.includes('omg-shadow-header'), 'client logo present on 3P');
   });
 
-  test('LG house file uses IC-style mailing footer with Sendy merge tags', () => {
-    const c = makeCampaign({ sourceId: 'lg', slug: 'lg-footer' });
+  test('house file mailing footer uses Sendy merge tags in the required order', () => {
+    const c = makeCampaign({ sourceId: 'lowvolt', slug: 'lv-footer' });
     const html = render(c, 'HF');
-    assert.ok(html.includes('To opt-out of marketing emails like these'));
     assert.match(html, /href="\[unsubscribe\]"/);
     assert.match(html, /href="\[webversion\]"/);
     assert.ok(!html.includes('href="#"'), 'no placeholder unsubscribe link');
     assert.ok(!html.includes('color:#888'), 'no plain gray fallback footer');
+    assert.doesNotMatch(html, /c\/o Aftertone Media/);
+    const addr = html.indexOf('Low Voltage<br>PO Box 2046<br>Warehouse 3<br>Brooklyn, NY');
+    const copy = html.indexOf('&copy; 2026 Low Voltage · Aftertone Media');
+    const notice = html.indexOf("You're receiving this because you subscribed to Low Voltage updates from Aftertone Media.");
+    const web = html.indexOf('href="[webversion]"');
+    const unsub = html.lastIndexOf('href="[unsubscribe]"');
+    assert.ok(copy > -1 && addr > copy, 'copyright then address');
+    assert.ok(notice > addr, 'address then receiving notice');
+    assert.ok(web > notice, 'receiving notice then view in browser');
+    assert.ok(unsub > web, 'view in browser then unsubscribe');
+    assert.match(html, /<strong><a href="\[unsubscribe\]"/);
   });
 
   test('percentage-width client logos are centered (LG house file)', () => {
@@ -386,12 +397,12 @@ describe('render() — body content', () => {
     c.base.bodyHtml =
       '<p>Intro paragraph.</p>' +
       '<div class="video-roadblock" style="text-align:center;margin:16px 0;">' +
-      '<a href="xlink35x"><img alt="Donation Page" src="https://eimagesrv.com/email/omg/x.png" width="582"></a></div>' +
+      '<a href="xlink35x"><img alt="Donation Page" src="https://example.com/x.png" width="582"></a></div>' +
       '<p>More copy.</p>';
     const html = render(c, 'HF');
     const introPos = html.indexOf('Intro paragraph');
     const morePos = html.indexOf('More copy');
-    const imgPos = html.indexOf('eimagesrv.com/email/omg/x.png');
+    const imgPos = html.indexOf('example.com/x.png');
     assert.ok(introPos > 0 && imgPos > introPos, 'graphic after intro');
     assert.ok(morePos > imgPos, 'copy after graphic');
   });
@@ -445,7 +456,7 @@ describe('render() — body content', () => {
     c.base.bodyHtml =
       '<p>Intro paragraph.</p>' +
       '<div class="video-roadblock" style="text-align:center;margin:16px 0;">' +
-      '<a href="xlink35x"><img alt="Donation Page" src="https://eimagesrv.com/email/omg/hero.png" width="582"></a></div>' +
+      '<a href="xlink35x"><img alt="Donation Page" src="https://example.com/hero.png" width="582"></a></div>' +
       '<p>More copy.</p>';
     const html = render(c, 'HF');
     assert.equal((html.match(/hero\.png/g) || []).length, 1, 'graphic appears exactly once');
@@ -472,8 +483,8 @@ describe('render() — body content', () => {
   test('hero-led with a distinct graphic.heroUrl: hero AND the body\'s own sidebar image both render', () => {
     const c = makeCampaign({ type: 'sidebar' });
     c.graphic.heroLed = true;
-    c.graphic.heroUrl = 'https://eimagesrv.com/email/fw/fw-fauci-fifth-hero.png';
-    c.graphic.ftpUrl = 'https://eimagesrv.com/email/fw/fw-fauci-fifth-stat.png';
+    c.graphic.heroUrl = 'https://example.com/fw-fauci-fifth-hero.png';
+    c.graphic.ftpUrl = 'https://example.com/fw-fauci-fifth-stat.png';
     c.graphic.isPlaceholder = false;
     const html = render(c, 'HF');
     const heroPos = html.indexOf('fw-fauci-fifth-hero.png');
@@ -489,7 +500,7 @@ describe('render() — body content', () => {
   test('hero-led with heroUrl on a roadblock (video) campaign: hero AND the body roadblock both render', () => {
     const c = makeCampaign();
     c.graphic.heroLed = true;
-    c.graphic.heroUrl = 'https://eimagesrv.com/email/fw/fw-fauci-fifth-hero.png';
+    c.graphic.heroUrl = 'https://example.com/fw-fauci-fifth-hero.png';
     c.base.bodyHtml = '<p>First line.</p><p>Second line.</p>';
     const html = render(c, 'HF');
     const heroPos = html.indexOf('fw-fauci-fifth-hero.png');
@@ -509,7 +520,7 @@ describe('render() — body content', () => {
     const c = makeCampaign();
     c.graphic.heroLed = true;
     c.graphic.heroOnly = true;
-    c.graphic.heroUrl = 'https://eimagesrv.com/email/fw/fw-fauci-fifth-hero.png';
+    c.graphic.heroUrl = 'https://example.com/fw-fauci-fifth-hero.png';
     c.base.bodyHtml = '<p>First line.</p><p>Second line.</p>';
     const html = render(c, 'HF');
     assert.equal((html.match(/alt="Donation Page"/g) || []).length, 1, 'only the hero image, no body image');
@@ -517,10 +528,10 @@ describe('render() — body content', () => {
     assert.match(html, /fw-fauci-fifth-hero\.png/, 'hero itself still renders');
   });
 
-  test('hero-led: MB variant still shows the list sponsor bar, plus hero and logo stacked below it', () => {
+  test('hero-led: AM variant still shows the list sponsor bar, plus hero and logo stacked below it', () => {
     const c = makeCampaign();
     c.graphic.heroLed = true;
-    const html = render(c, 'MB', { destId: 'ic' });
+    const html = render(c, 'AM', { destId: 'ic' });
     const sponsorPos = html.indexOf('Independent Citizen');
     const heroPos = html.indexOf('alt="Donation Page"');
     const logoPos = html.indexOf('omg-shadow-header-400px.png');
@@ -561,7 +572,7 @@ describe('render() — body content', () => {
     // utm_campaign is ALWAYS 'mb' app-wide for campaigns we generate — the
     // medium carries the routing distinction (hf/ohf/mb/3p), not the campaign.
     assert.match(html, /utm_medium=hf/);
-    assert.match(html, /utm_campaign=mb/);
+    assert.match(html, /utm_campaign=am/);
     // Slug appears in path with the omg- prefix
     assert.match(html, /omg-cash-for-sigs-hf/);
   });
@@ -573,11 +584,11 @@ describe('render() — body content', () => {
     assert.doesNotMatch(html, /secure\.anedot\.com\/fw\//, 'not on the anedot default until FW\'s account is live');
   });
 
-  test('unsub header stays generic on prospect (MB) sends even for a client with unsubHeaderHtml — IC/TLD, never brand-specific', () => {
+  test('unsub header stays generic on prospect (AM) sends even for a client with unsubHeaderHtml — IC/TLD, never brand-specific', () => {
     const c = makeCampaign({ sourceId: 'fw' });
     const hf = render(c, 'HF');
-    const ic = render(c, 'MB', { destId: 'ic' });
-    const tld = render(c, 'MB', { destId: 'tld' });
+    const ic = render(c, 'AM', { destId: 'ic' });
+    const tld = render(c, 'AM', { destId: 'tld' });
     assert.match(hf, /Not interested in Freedom Watch updates/, 'HF still gets FW\'s own unsub copy');
     assert.match(ic, /We appreciate your subscription to our alerts and updates/, 'IC always gets the generic list copy');
     assert.doesNotMatch(ic, /Freedom Watch updates/, 'no brand-specific text on a prospect send');
@@ -585,14 +596,14 @@ describe('render() — body content', () => {
     assert.doesNotMatch(tld, /Freedom Watch updates/, 'no brand-specific text on a prospect send');
   });
 
-  test('MB variant URLs use mb routing + IC/TLD destId opt', () => {
+  test('AM variant URLs use mb routing + IC/TLD destId opt', () => {
     const c = makeCampaign();
-    const ic = render(c, 'MB', { destId: 'ic' });
-    const tld = render(c, 'MB', { destId: 'tld' });
-    // Both render the MB suffix on the donate path
-    assert.match(ic, /omg-cash-for-sigs-mb/);
-    assert.match(tld, /omg-cash-for-sigs-mb/);
-    assert.match(ic, /utm_campaign=mb/);
+    const ic = render(c, 'AM', { destId: 'ic' });
+    const tld = render(c, 'AM', { destId: 'tld' });
+    // Both render the AM suffix on the donate path
+    assert.match(ic, /omg-cash-for-sigs-am/);
+    assert.match(tld, /omg-cash-for-sigs-am/);
+    assert.match(ic, /utm_campaign=am/);
     assert.match(ic, /utm_medium=ic/);
     assert.match(tld, /utm_medium=tld/);
     // List-specific sponsor bars: IC shows the IC wordmark, TLD shows the TLD logo.
@@ -607,9 +618,9 @@ describe('render() — body content', () => {
   test('3P variant URLs include the 3P code in path + utm_medium', () => {
     const c = makeCampaign();
     const html = render(c, '3P', { threePCode: 'BMD' });
-    assert.match(html, /omg-cash-for-sigs-mb-bmd/);
+    assert.match(html, /omg-cash-for-sigs-am-bmd/);
     assert.match(html, /utm_medium=bmd/);
-    assert.match(html, /utm_campaign=mb/);
+    assert.match(html, /utm_campaign=am/);
   });
 });
 
@@ -625,16 +636,16 @@ describe('render() — variant overrides', () => {
     assert.ok(hfHtml.includes('HF-specific copy'));
     assert.ok(!hfHtml.includes('Hello and welcome'));
 
-    // MB still gets base content
-    const mbHtml = render(c, 'MB');
+    // AM still gets base content
+    const mbHtml = render(c, 'AM');
     assert.ok(mbHtml.includes('Hello and welcome'));
     assert.ok(!mbHtml.includes('HF-specific copy'));
   });
 
   test('greeting override is reflected in rendered greeting line', () => {
     const c = makeCampaign();
-    setVariantOverride(c, 'MB', { greeting: 'Friend' });
-    const html = render(c, 'MB');
+    setVariantOverride(c, 'AM', { greeting: 'Friend' });
+    const html = render(c, 'AM');
     assert.match(html, /\[FirstName,fallback=Friend\]/);
   });
 });
@@ -778,6 +789,34 @@ describe('render() — recurring (monthly) xlink tokens', () => {
     const html = render(x, 'HF', { includeFullDocument: false });
     assert.ok(/frequency=monthly/.test(html), 'sanitize/stamping dropped the recurring token');
     assert.ok(/amount=25/.test(html));
+  });
+});
+
+describe('render() — client URL + rebuilt house footer', () => {
+  test('logo href falls back to the artist Client URL when the CTA is still an xlink', () => {
+    assert.equal(resolveHeaderHref('xlink-stream', CLIENTS.mira), 'https://mira.aftertone.demo');
+    assert.equal(
+      resolveHeaderHref('https://go.aftertone.demo/mira-show-hf?cta=stream', CLIENTS.mira),
+      'https://go.aftertone.demo/mira-show-hf?cta=stream',
+    );
+  });
+
+  test('rebuilds mailing footer when houseFooterHtml is missing or stale', () => {
+    const saved = CLIENTS.mira.houseFooterHtml;
+    CLIENTS.mira.houseFooterHtml = '';
+    try {
+      const c = createCampaign({ slug: 'mira-footer', sourceId: 'mira', sourceKind: 'client' });
+      c.base.bodyHtml = '<p>Hello from the road.</p>';
+      const html = render(c, 'HF', { includeFullDocument: false });
+      assert.match(html, /Mira Vale<br>PO Box 2046<br>Studio 4<br>Los Angeles, CA/);
+      assert.match(html, /&copy; 2026 Mira Vale · Aftertone Media/);
+      assert.match(html, /You're receiving this because you subscribed to Mira Vale updates from Aftertone Media/);
+      assert.match(html, /href="\[webversion\]"/);
+      assert.match(html, /<strong><a href="\[unsubscribe\]"/);
+      assert.doesNotMatch(html, /c\/o Aftertone Media/);
+    } finally {
+      CLIENTS.mira.houseFooterHtml = saved;
+    }
   });
 });
 

@@ -23,32 +23,32 @@ function test(name, fn) {
 
 console.log('\ngraphic-apply');
 
-test('isPlaceholderGraphicUrl detects stock placeholders', () => {
-  assert.equal(isPlaceholderGraphicUrl('http://eimagesrv.wpengine.com/email/placeholder_video.png'), true);
-  assert.equal(isPlaceholderGraphicUrl('http://eimagesrv.com/email/omg/hero.png'), false);
+test('isPlaceholderGraphicUrl detects generated gray fallbacks, not real photos', () => {
+  assert.equal(isPlaceholderGraphicUrl('https://placehold.co/600x338/1a1a1a/ffffff.png?text=Roadblock'), true);
+  assert.equal(isPlaceholderGraphicUrl('https://images.unsplash.com/photo-1470229722913-7c0e2dbbafd3?auto=format&fit=crop&w=600&h=338&q=80'), false);
 });
 
 test('applyGraphicToBodyHtml updates img src only, not anchor href', () => {
   const body = '<div class="video-roadblock"><a href="xlink50x"><img src="http://old" alt="Donation Page"></a></div>';
   const out = applyGraphicToBodyHtml(body, {
-    ftpUrl: 'http://eimagesrv.com/email/omg/hero.png',
+    ftpUrl: 'https://images.unsplash.com/photo-demo.jpg',
     amount: 50,
   });
-  assert.match(out, /src="http:\/\/eimagesrv\.com\/email\/omg\/hero\.png"/);
-  assert.match(out, /href="xlink50x"/);
+  assert.match(out, /src="https:\/\/images\.unsplash\.com\/photo-demo\.jpg"/);
+  assert.match(out, /href="xlink-stream"/);
 });
 
 test('repairGraphicAnchors fixes image URL used as href', () => {
-  const body = '<div class="video-roadblock"><a href="http://eimagesrv.com/email/omg/hero.png"><img src="http://eimagesrv.com/email/omg/hero.png" alt="Donation Page"></a></div>';
+  const body = '<div class="video-roadblock"><a href="https://images.unsplash.com/photo-demo.jpg"><img src="https://images.unsplash.com/photo-demo.jpg" alt="Donation Page"></a></div>';
   const out = repairGraphicAnchors(body, { amount: 35 });
-  assert.match(out, /href="xlink35x"/);
-  assert.match(out, /src="http:\/\/eimagesrv\.com\/email\/omg\/hero\.png"/);
+  assert.match(out, /href="xlink-stream"/);
+  assert.match(out, /src="https:\/\/images\.unsplash\.com\/photo-demo\.jpg"/);
 });
 
 test('repairGraphicAnchors wraps bare Donation Page img', () => {
   const body = '<p><img src="http://x/y.png" alt="Donation Page" width="582"></p>';
   const out = repairGraphicAnchors(body);
-  assert.match(out, /<a href="xlinkx"[^>]*><img[^>]*alt="Donation Page"/);
+  assert.match(out, /<a href="xlink-stream"[^>]*><img[^>]*alt="Donation Page"/);
 });
 
 test('ensureRoadblockInBody inserts after the first paragraph, not before it', () => {
@@ -57,7 +57,7 @@ test('ensureRoadblockInBody inserts after the first paragraph, not before it', (
     amount: 35,
   });
   assert.match(out, /video-roadblock/);
-  assert.match(out, /href="xlink35x"/);
+  assert.match(out, /href="xlink-stream"/);
   const helloPos = out.indexOf('Hello');
   const roadblockPos = out.indexOf('video-roadblock');
   const secondPos = out.indexOf('Second line');

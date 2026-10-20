@@ -37,7 +37,7 @@ import {
  * Push a campaign variant to its destination list.
  *
  * @param {object} campaign
- * @param {'HF'|'OHF'|'MB'|'3P'} variantKey
+ * @param {'HF'|'OHF'|'AM'|'3P'} variantKey
  * @param {object} [opts]
  * @param {string} [opts.destId]       — explicit destination list id
  * @param {'sendy'|'mautic'} [opts.platform] — force a specific platform
@@ -202,14 +202,10 @@ function defaultDestForVariant(campaign, variantKey) {
   switch (variantKey) {
     case 'HF':
       return client.houseListId;
-    case 'OHF':
-      return client.crossHouseListId ?? null; // LG-OMG only
-    case 'MB':
-      // Real campaigns can pass an explicit destId via opts.destId (IC vs TLD).
-      // Default to IC if unspecified.
-      return 'ic';
+    case 'AM':
+      return 'setlist';
     case '3P':
-      return 'ic';
+      return 'setlist';
     default:
       return null;
   }

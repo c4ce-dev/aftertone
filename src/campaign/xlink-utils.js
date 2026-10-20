@@ -1,85 +1,64 @@
-// src/campaign/xlink-utils.js
+// Typed CTA placeholders. No dollar amounts.
 //
-// Shared xlink placeholder helpers (amount from CTA text, href tokens).
-//
-// Token grammar — ONE definition, imported everywhere:
-//
-//   xlinkx              → donate link, campaign's default amount
-//   xlink25x            → donate link, $25
-//   xlinkxrecurring     → default amount, MONTHLY (&frequency=monthly)
-//   xlink25xrecurring   → $25/month
-//
-// Every module that recognizes, validates, or rewrites an xlink href must use
-// XLINK_TOKEN_SOURCE / XLINK_HREF_RE rather than hand-rolling `xlink\d*x`. A
-// stricter copy anywhere would treat a recurring token as a bogus href and
-// silently rewrite it back to one-time, which is a wrong-donation-type bug
-// nobody would catch until the money came in.
+//   xlink-stream    xlink-tickets    xlink-merch
+//   xlink-presave   xlink-watch      xlink-follow
+//   xlinkx          → campaign.primaryCta (default stream)
 
-/** Raw pattern body, for embedding inside larger regexes. Has NO capture groups. */
-export const XLINK_TOKEN_SOURCE = 'xlink\\d*x(?:recurring)?';
+import { CTA_TYPES } from './schema.js';
 
-/** Whole-href match. Groups: 1 = amount digits (may be ''), 2 = 'recurring' | undefined. */
-export const XLINK_HREF_RE = /^xlink(\d*)x(recurring)?$/i;
+export const CTA_TYPE_SET = new Set(CTA_TYPES);
 
-/** Global scan for tokens embedded in HTML. Same groups as XLINK_HREF_RE. */
-export const XLINK_TOKEN_RE = /xlink(\d*)x(recurring)?/gi;
+export const XLINK_TOKEN_SOURCE = 'xlink(?:-[a-z]+|x)';
+export const XLINK_HREF_RE = /^xlink(?:-([a-z]+)|x)$/i;
+export const XLINK_TOKEN_RE = /xlink(?:-([a-z]+)|x)/gi;
 
-function stripTags(s) {
-  return String(s || '').replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
+export function ctaTypeFromText(text) {
+  const t = String(text || '').toLowerCase();
+  if (/\b(ticket|tour|on-?sale|show)\b/.test(t)) return 'tickets';
+  if (/\b(merch|shop|store|vinyl|tee)\b/.test(t)) return 'merch';
+  if (/\b(pre-?save|presave)\b/.test(t)) return 'presave';
+  if (/\b(watch|video|premiere|youtube)\b/.test(t)) return 'watch';
+  if (/\b(follow|subscribe|instagram|social)\b/.test(t)) return 'follow';
+  if (/\b(stream|listen|spotify|apple music|play)\b/.test(t)) return 'stream';
+  return null;
 }
 
-/** First $N in CTA label → donation amount (e.g. "CHIP IN $50" → 50). */
-export function amountFromCtaText(text) {
-  const m = String(text || '').match(/\$(\d+)/);
-  return m ? Number(m[1]) : null;
+export function xlinkHref(type = 'stream') {
+  const t = CTA_TYPE_SET.has(type) ? type : 'stream';
+  return `xlink-${t}`;
 }
 
-/** True when the CTA copy asks for a monthly gift ("$25 a month", "monthly"). */
-export function isRecurringCtaText(text) {
-  return /\b(monthly|per month|a month|each month|every month|recurring)\b/i.test(String(text || ''));
-}
-
-/**
- * Build an xlink token.
- * @param {number|null} amount
- * @param {boolean} [recurring] — append the monthly marker
- */
-export function xlinkHref(amount, recurring = false) {
-  const base = amount && amount > 0 ? `xlink${amount}x` : 'xlinkx';
-  return recurring ? `${base}recurring` : base;
-}
-
-/**
- * Parse an xlink href into its parts.
- * @returns {{ amount: number|null, recurring: boolean }|null} null if not an xlink
- */
 export function parseXlinkHref(href) {
   const m = XLINK_HREF_RE.exec(String(href || '').trim());
   if (!m) return null;
-  return {
-    amount: m[1] ? Number(m[1]) : null,
-    recurring: !!m[2],
-  };
+  const type = (m[1] || 'stream').toLowerCase();
+  return { type: CTA_TYPE_SET.has(type) ? type : 'stream' };
 }
 
-/** True for any xlink token, one-time or recurring. */
 export function isXlinkHref(href) {
   return XLINK_HREF_RE.test(String(href || '').trim());
 }
 
-/**
- * Align xlink href with the $ amount in the anchor text (buttons + inline CTAs).
- * The recurring marker is carried over untouched: only the amount is re-synced,
- * because the frequency comes from the author's token, not from the label.
- */
+/** Kept so older callers compile — amounts are gone. */
+export function amountFromCtaText() {
+  return null;
+}
+
+export function isRecurringCtaText() {
+  return false;
+}
+
 export function syncXlinkAmountsFromText(html) {
+  return html || '';
+}
+
+export function syncXlinkTypesFromText(html, fallbackType = 'stream') {
   if (!html) return '';
   return html.replace(
-    new RegExp(`<a\\b([^>]*\\bhref\\s*=\\s*["'])(${XLINK_TOKEN_SOURCE})(["'][^>]*>)>([\\s\\S]*?)</a>`, 'gi'),
+    /<a\b([^>]*\bhref\s*=\s*["'])(xlink(?:-[a-z]+|x))(["'][^>]*>)>([\s\S]*?)<\/a>/gi,
     (full, pre, href, post, inner) => {
-      const parsed = parseXlinkHref(href);
-      const amount = amountFromCtaText(stripTags(inner));
-      const next = xlinkHref(amount, parsed?.recurring ?? false);
+      const inferred = ctaTypeFromText(inner.replace(/<[^>]+>/g, ' ')) || fallbackType;
+      const next = xlinkHref(inferred);
       if (next.toLowerCase() === href.toLowerCase()) return full;
       return `<a${pre}${next}${post}>${inner}</a>`;
     },

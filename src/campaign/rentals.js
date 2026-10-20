@@ -13,24 +13,26 @@
 //
 // Pure (no DOM, no fetch) — push.js handles the actual Sendy POST.
 
+import { LISTS, sponsoredListHeaderLogo } from '../hub/lists.js';
+
 // ──────────────────────────────────────────────────────────────────────────
 // Paste-parser (Donor Bureau portal page)
 // ──────────────────────────────────────────────────────────────────────────
 
-const MB_UTM_SLOTS = ['utm_term', 'utm_content', 'utm_medium', 'utm_source', 'utm_campaign'];
+const AM_UTM_SLOTS = ['utm_term', 'utm_content', 'utm_medium', 'utm_source', 'utm_campaign'];
 
 /**
- * Add Media Bridge attribution without changing any vendor-owned UTM value.
+ * Add Aftertone Media attribution without changing any vendor-owned UTM value.
  * We prefer utm_term (the established rental convention), then use the first
  * other unused standard UTM slot. If all five slots are occupied, leave the
  * URL untouched instead of clobbering the vendor's tracking.
  */
-export function addMediaBridgeTracking(url, value = 'mb') {
+export function addAftertoneTracking(url, value = 'am') {
   if (!url || typeof url !== 'string') return url;
   const decoded = url.replace(/&amp;/gi, '&');
   const escapedValue = String(value).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  if (MB_UTM_SLOTS.some((key) => new RegExp(`[?&]${key}=${escapedValue}(?:&|#|$)`, 'i').test(decoded))) return url;
-  const slot = MB_UTM_SLOTS.find((key) => !new RegExp(`[?&]${key}=`, 'i').test(decoded));
+  if (AM_UTM_SLOTS.some((key) => new RegExp(`[?&]${key}=${escapedValue}(?:&|#|$)`, 'i').test(decoded))) return url;
+  const slot = AM_UTM_SLOTS.find((key) => !new RegExp(`[?&]${key}=`, 'i').test(decoded));
   if (!slot) return url;
 
   const hashAt = url.indexOf('#');
@@ -136,7 +138,7 @@ export function parseDonorBureauPaste(text) {
   if (landingLine) {
     const m = landingLine.match(/https?:\/\/[^\s]+/i);
     let lp = (m ? m[0] : landingLine).trim();
-    // Keep the vendor URL untouched here. Destination-specific MB tracking
+    // Keep the vendor URL untouched here. Destination-specific AM tracking
     // is added later while rendering the IC or TLD variant.
     r.landingPage = lp;
   } else r.errors.push('Landing Page not found');
@@ -162,7 +164,7 @@ export function extractSponsorFromFilename(filename) {
 }
 
 /** Rough preview text from sanitized body HTML (first ~120 chars of plain text). */
-export function extractPreviewSnippet(html, fallback = 'Patriot') {
+export function extractPreviewSnippet(html, fallback = 'Friend') {
   if (!html) return '';
   const stripped = String(html)
     .replace(/<style[\s\S]*?<\/style>/gi, ' ')
@@ -195,7 +197,7 @@ export function createRentalFromFile(file, html, opts = {}) {
     fileName: file.name,
     fileSize: file.size || (html ? html.length : 0),
     // Rental creatives arrive with vendor-owned, per-link tracking. Keep the
-    // source URLs intact; wrapSponsoredRentalForList adds MB attribution to
+    // source URLs intact; wrapSponsoredRentalForList adds AM attribution to
     // an unused UTM slot at render time.
     html: rentalHtml,
     sanitizeReport: null,
@@ -203,7 +205,7 @@ export function createRentalFromFile(file, html, opts = {}) {
     formData: {
       clientName: extractSponsorFromFilename(file.name),
       creativeId: null,
-      campaignTitle: null,
+      campaignTitle: String(file.name || '').replace(/\.html?$/i, ''),
       subject: null,
       subjectIc: null,
       subjectTld: null,
@@ -215,10 +217,37 @@ export function createRentalFromFile(file, html, opts = {}) {
     },
     rentalParse: null,
     vendor: opts.vendor || null, // 'donorbureau' | 'olympic'
-    lists: Array.isArray(opts.lists) ? opts.lists.slice() : ['ic', 'tld'],
+    lists: Array.isArray(opts.lists) ? opts.lists.slice() : ['setlist', 'bside', 'backstage'],
     pushStatus: {}, // { ic: 'pending'|'queued'|'success'|'error', tld: ... }
     createdAt: Date.now(),
   };
+}
+
+/** House AM campaigns only — never rental-shaped partner creatives. */
+export function isHouseCampaignRecord(row) {
+  if (!row || typeof row !== 'object') return false;
+  const id = String(row.id || '');
+  if (id.startsWith('rental-') || id.startsWith('camp-')) return false;
+  if (row.fileName && row.formData && !row.sourceId) return false;
+  return Boolean(row.slug && row.sourceId);
+}
+
+export function isolateHouseCampaigns(campaigns) {
+  return (campaigns || []).filter(isHouseCampaignRecord);
+}
+
+/** Partner creatives only — never AM store campaigns or camp-* wrappers. */
+export function isSponsoredRentalRecord(row) {
+  if (!row || typeof row !== 'object') return false;
+  if (isHouseCampaignRecord(row)) return false;
+  const id = String(row.id || '');
+  if (!id || id.startsWith('camp-')) return false;
+  if (row.campaignId) return false;
+  return Boolean(row.fileName || row.formData || row.html != null);
+}
+
+export function isolateSponsoredRentals(rentals) {
+  return (rentals || []).filter(isSponsoredRentalRecord);
 }
 
 /** Apply a parsed Donor Bureau result to a rental's formData. */
@@ -248,38 +277,33 @@ export function subjectForRentalList(rental, listKey) {
   const fd = rental?.formData || {};
   // The opposite list is the explicit fallback. `subject` is retained only
   // as a migration bridge for rentals saved before list-specific subjects.
-  if (listKey === 'ic') return (fd.subjectIc || fd.subjectTld || fd.subject || '').trim();
-  if (listKey === 'tld') return (fd.subjectTld || fd.subjectIc || fd.subject || '').trim();
-  return (fd.subjectIc || fd.subjectTld || fd.subject || '').trim();
+  if (listKey === 'backstage') {
+    return (fd.subjectBackstage || fd.subjectIc || fd.subjectTld || fd.subject || '').trim();
+  }
+  if (listKey === 'setlist' || listKey === 'ic') return (fd.subjectIc || fd.subjectTld || fd.subject || '').trim();
+  if (listKey === 'bside' || listKey === 'tld') return (fd.subjectTld || fd.subjectIc || fd.subject || '').trim();
+  return (fd.subjectIc || fd.subjectTld || fd.subjectBackstage || fd.subject || '').trim();
 }
 
 // ──────────────────────────────────────────────────────────────────────────
 // IC / TLD list shell wrapping (mirrors mb-cursor/src/js/rentalBatchUpload.js)
 // ──────────────────────────────────────────────────────────────────────────
 
-const SPONSORED_LIST_HEADER_LOGO = {
-  ic:  '<img alt="Independent Citizen" src="https://eimagesrv.com/email/ic/IC_wordmark-main.png" width="300" style="vertical-align:top;border:0;outline:none;">',
-  tld: '<img alt="The Liberty Dispatch" src="https://eimagesrv.com/email/tld/TLD-Logo-v2.png" width="300" style="vertical-align:top;border:0;outline:none;">',
+export const SPONSORED_LIST_HEADER_LOGO = {
+  setlist: sponsoredListHeaderLogo('setlist'),
+  bside: sponsoredListHeaderLogo('bside'),
+  backstage: sponsoredListHeaderLogo('backstage'),
+  ic: sponsoredListHeaderLogo('setlist'),
+  tld: sponsoredListHeaderLogo('bside'),
 };
 
-const SPONSORED_LIST_FOOTER = {
-  ic:
-    '<tr><td style="padding-left:20px;padding-right:20px;font-family:\'Helvetica Neue\',Helvetica,Arial,sans-serif;background-color:#ffffff;font-size:12px;line-height:23px;color:#000000;padding-top:20px;padding-bottom:20px;text-align:left;"><center><hr><br>' +
-    '&copy; 2026 Independent Citizen<br>11300 Astarita Ave<br>Partlow, VA 22534<br>' +
-    'Material Connection Disclosure: The sender of this email may receive compensation for the advertising contained in this message. ' +
-    'Any products or services offered by sponsors or advertisers have not been evaluated by Independent Citizen and as such no warranty or claims are made.<br><br>' +
-    '<strong><span style="font-size:12px;">To opt-out of marketing emails like these, please unsubscribe below.</span><br></strong>' +
-    '<a href="[unsubscribe]" style="text-decoration:underline;color:#4230fe;">Unsubscribe</a><br>' +
-    '<a href="[webversion]" style="text-decoration:underline;color:#4230fe;">View Web Version</a></center></td></tr>',
-  tld:
-    '<tr><td style="padding-left:20px;padding-right:20px;font-family:\'Helvetica Neue\',Helvetica,Arial,sans-serif;background-color:#292c34;font-size:12px;line-height:23px;color:#ffffff;padding-top:20px;padding-bottom:20px;text-align:left;"><center><hr><br>' +
-    '&copy; 2026 The Liberty Dispatch<br>11300 Astarita Ave<br>Partlow, VA 22534<br>' +
-    'Material Connection Disclosure: The sender of this email may receive compensation for the advertising contained in this message. ' +
-    'Any products or services offered by sponsors or advertisers have not been evaluated by The Liberty Dispatch and as such no warranty or claims are made.<br><br>' +
-    '<strong><span style="font-size:12px;">To opt-out of marketing emails like these, please unsubscribe below.</span><br></strong>' +
-    '<a href="[unsubscribe]" style="text-decoration:underline;color:hsl(220,100%,70%);">Unsubscribe</a><br>' +
-    '<a href="[webversion]" style="text-decoration:underline;color:hsl(220,100%,70%);">View Web Version</a></center></td></tr>',
-};
+function sponsoredListFooterRow(listKey) {
+  const destId = listKey === 'tld' ? 'bside'
+    : listKey === 'ic' ? 'setlist'
+    : listKey;
+  const footerHtml = LISTS[destId]?.footerHtml || LISTS.setlist.footerHtml;
+  return '<tr><td style="padding:0;">' + footerHtml + '</td></tr>';
+}
 
 /** Append a query param onto a URL, respecting whether it already has a "?". */
 function appendParam(url, key, value) {
@@ -296,7 +320,7 @@ function replaceLinksInHtml(htmlContent, landingPageUrl, trackingValue) {
     if (url === '[unsubscribe]' || url === '[webversion]') return m;
     // Vendor URLs are authoritative. Preserve every existing query parameter
     // and add our marker only in an unused UTM slot.
-    if (/^https?:\/\//i.test(url)) return 'href="' + addMediaBridgeTracking(url, trackingValue) + '"';
+    if (/^https?:\/\//i.test(url)) return 'href="' + addAftertoneTracking(url, trackingValue) + '"';
     // sanitizeBodyLinks (run earlier, in createRentalFromFile) already
     // converted the vendor's tiered donate buttons into xlinkNx placeholders
     // carrying the button's dollar amount (e.g. "Donate $250" → xlink250x).
@@ -305,7 +329,7 @@ function replaceLinksInHtml(htmlContent, landingPageUrl, trackingValue) {
     // amount, so a $10 click and a $1,000 click went to the same page.
     // Carry the amount through as a query param instead.
     const amountMatch = /^xlink(\d+)x$/i.exec(url);
-    const trackedLandingPage = addMediaBridgeTracking(landingPageUrl, trackingValue);
+    const trackedLandingPage = addAftertoneTracking(landingPageUrl, trackingValue);
     if (amountMatch) return 'href="' + appendParam(trackedLandingPage, 'amount', amountMatch[1]) + '"';
     return 'href="' + trackedLandingPage + '"';
   });
@@ -324,8 +348,13 @@ export function wrapSponsoredRentalForList(rental, listKey) {
   const sponsorName = fd.clientName || 'Our Sponsor';
   const previewText = fd.preheader || 'Support our sponsor today.';
   const landingPage = fd.landingPage || '';
-  const trackingValue = listKey === 'tld' ? 'mb-tld' : 'mb-ic';
-  const documentTitle = listKey === 'tld' ? 'The Liberty Dispatch' : 'Independent Citizen';
+  const trackingValue = listKey === 'backstage'
+    ? 'am-backstage'
+    : (listKey === 'tld' || listKey === 'bside') ? 'am-bside'
+    : 'am-setlist';
+  const documentTitle = listKey === 'backstage' ? 'Backstage'
+    : (listKey === 'tld' || listKey === 'bside') ? 'B-Side'
+    : 'The Setlist';
   const rawHtml = rental.html || '';
 
   // Pull the inner <body> if a full doc was uploaded
@@ -371,14 +400,14 @@ export function wrapSponsoredRentalForList(rental, listKey) {
   });
 
   const logoHtml = SPONSORED_LIST_HEADER_LOGO[listKey] || SPONSORED_LIST_HEADER_LOGO.ic;
-  const listFooterRow = SPONSORED_LIST_FOOTER[listKey] || SPONSORED_LIST_FOOTER.ic;
+  const listFooterRow = sponsoredListFooterRow(listKey);
 
   const unsubscribeHeader =
     '<table border="0" cellpadding="0" cellspacing="0" role="presentation" width="100%" style="mso-table-lspace:0pt;mso-table-rspace:0pt;border-collapse:collapse;width:100%;"><tbody><tr>' +
     '<td style="padding:0;font-family:\'Helvetica Neue\',Helvetica,Arial,sans-serif;font-size:13px;line-height:17px;color:#181818;text-align:center;">' +
-    '<div style="margin:0;padding:0;line-height:17px;">We appreciate your subscription to our alerts and updates.</div>' +
-    '<div style="margin:2px 0 0;padding:0;line-height:17px;">To be removed from this list, ' +
-    '<strong><a href="[unsubscribe]" style="text-decoration:underline;color:#3737ef;">unsubscribe here</a></strong>.</div>' +
+    '<div style="margin:0;padding:0;line-height:17px;">Thanks for being on this list.</div>' +
+    '<div style="margin:2px 0 0;padding:0;line-height:17px;">Don\'t want these emails? ' +
+    '<strong><a href="[unsubscribe]" style="text-decoration:underline;color:#111111;font-weight:700;">Unsubscribe</a></strong>.</div>' +
     '<hr style="margin:6px 0 0;"></td></tr></tbody></table>';
 
   const sponsorHeader =
@@ -386,7 +415,7 @@ export function wrapSponsoredRentalForList(rental, listKey) {
     '<tr><td style="padding:0 20px;background-color:#ffffff;text-align:center;" align="center">' +
     '<table border="0" cellpadding="0" cellspacing="0" style="border-collapse:collapse;mso-table-lspace:0pt;mso-table-rspace:0pt;max-width:600px;width:100%;margin:0 auto;" width="100%" align="center"><tbody>' +
     '<tr><td style="padding-top:16px;padding-bottom:8px;text-align:center;" align="center">' +
-    '<div style="text-align:center;"><a href="' + (landingPage ? addMediaBridgeTracking(landingPage, trackingValue) : '#') + '" style="display:inline-block;">' + logoHtml + '</a></div></td></tr>' +
+    '<div style="text-align:center;"><a href="' + (landingPage ? addAftertoneTracking(landingPage, trackingValue) : '#') + '" style="display:inline-block;text-decoration:none;">' + logoHtml + '</a></div></td></tr>' +
     '<tr><td style="padding-top:8px;padding-bottom:12px;font-family:\'Palatino\',serif;font-size:16px;line-height:20px;color:#2c2c2c;text-align:center;" align="center">' +
     '<hr style="margin:0 0 10px 0;">Please read the update below from our sponsor, ' + sponsorName + '.<hr style="margin:10px 0 0 0;">' +
     '</td></tr></tbody></table></td></tr></tbody></table>';
@@ -433,8 +462,290 @@ export function validateRentalForPush(rental) {
   const fd = rental.formData || {};
   if (!fd.clientName) errors.push('Client Name');
   if (!fd.campaignTitle) errors.push('Campaign title');
-  if (!fd.subjectIc && !fd.subjectTld && !fd.subject) errors.push('IC or TLD subject');
-  if (!fd.fromAlias)  errors.push('From Alias');
+  if (!fd.subjectIc && !fd.subjectTld && !fd.subjectBackstage && !fd.subject) errors.push('Subject');
+  if (!fd.fromAlias)  errors.push('From name');
   if (!rental.html || rental.html.length < 50) errors.push('HTML body');
   return errors;
+}
+
+export const DISTRIBUTION_DESTINATIONS = [
+  { id: 'setlist', label: 'Setlist', full: 'The Setlist', color: '#1f8fd8' },
+  { id: 'bside', label: 'B-Side', full: 'B-Side', color: '#6b4e9b' },
+  { id: 'backstage', label: 'Backstage', full: 'Backstage', color: '#c45a1a' },
+];
+
+export function validateWrappedHtml(html, destId) {
+  const issues = [];
+  if (!html || html.length < 80) issues.push('HTML too short');
+  if (!/<!doctype html>/i.test(html || '')) issues.push('Missing doctype');
+  if (!/\[unsubscribe\]/i.test(html || '')) issues.push('Missing unsubscribe');
+  const mark = { setlist: 'THE SETLIST', bside: 'B-SIDE', backstage: 'BACKSTAGE', ic: 'THE SETLIST', tld: 'B-SIDE' }[destId];
+  if (mark && !(html || '').includes(mark)) issues.push(`Missing ${destId} branding`);
+  return issues;
+}
+
+/** Parse, stamp, and validate one file × one destination. */
+export function processRentalForDestination(rental, destId) {
+  const fieldErrors = validateRentalForPush(rental);
+  const html = wrapSponsoredRentalForList(rental, destId);
+  const htmlErrors = validateWrappedHtml(html, destId);
+  return {
+    destId,
+    html,
+    ok: fieldErrors.length === 0 && htmlErrors.length === 0,
+    fieldErrors,
+    htmlErrors,
+  };
+}
+
+export function processDistributionBatch(rentals, destIds) {
+  const items = [];
+  for (const rental of rentals || []) {
+    for (const destId of destIds || []) {
+      items.push({ rentalId: rental.id, fileName: rental.fileName, ...processRentalForDestination(rental, destId) });
+    }
+  }
+  const ok = items.filter((i) => i.ok).length;
+  return { items, ok, failed: items.length - ok, total: items.length };
+}
+
+/** Full table-based partner/artist creative — hero, greeting, body, CTAs. */
+export function buildFeaturedCreativeHtml({
+  title = 'New release',
+  eyebrow = '',
+  artist = '',
+  kicker = '',
+  color = '#1f8fd8',
+  greeting = 'Hey [FirstName,fallback=Friend],',
+  paragraphs = [],
+  ctas = [],
+  note = '',
+} = {}) {
+  const paras = (paragraphs || []).map((p) =>
+    `<p style="margin:0 0 14px;">${p}</p>`
+  ).join('\n    ');
+  const buttons = (ctas || []).map((cta, i) => {
+    const href = cta.href || '#';
+    const label = cta.label || 'Read more';
+    if (i === 0) {
+      return `<a href="${href}" style="display:inline-block;background:${color};color:#ffffff;font-family:Helvetica,Arial,sans-serif;font-size:14px;font-weight:700;letter-spacing:0.06em;text-decoration:none;padding:14px 28px;border-radius:999px;">${label}</a>`;
+    }
+    return `<div style="margin-top:12px;font-family:Helvetica,Arial,sans-serif;font-size:13px;"><a href="${href}" style="color:${color};font-weight:700;">${label}</a></div>`;
+  }).join('\n      ');
+  return `<!DOCTYPE html>
+<html lang="en"><head><meta charset="UTF-8"><title>${title}</title></head>
+<body>
+<table role="presentation" border="0" cellpadding="0" cellspacing="0" width="100%" style="border-collapse:collapse;font-family:Georgia,'Times New Roman',serif;color:#162433;">
+  <tr><td style="padding:4px 8px 14px;text-align:center;font-family:Helvetica,Arial,sans-serif;font-size:11px;letter-spacing:0.32em;font-weight:700;color:#5f7f9a;">${eyebrow || artist}</td></tr>
+  <tr><td style="padding:0;">
+    <table role="presentation" border="0" cellpadding="0" cellspacing="0" width="100%" style="border-collapse:collapse;">
+      <tr><td align="center" bgcolor="#12324a" style="padding:42px 24px 36px;background:linear-gradient(180deg,#0d2438 0%,${color} 58%,#cfefff 100%);color:#ffffff;text-align:center;">
+        <div style="font-family:Helvetica,Arial,sans-serif;font-size:12px;letter-spacing:0.28em;font-weight:700;">${artist}</div>
+        <div style="font-size:32px;line-height:1.15;font-weight:700;margin:10px 0 8px;">${title}</div>
+        <div style="font-family:Helvetica,Arial,sans-serif;font-size:13px;letter-spacing:0.04em;opacity:0.92;">${kicker}</div>
+      </td></tr>
+    </table>
+  </td></tr>
+  <tr><td style="padding:22px 8px 8px;font-size:16px;line-height:1.65;">
+    <p style="margin:0 0 14px;">${greeting}</p>
+    ${paras}
+  </td></tr>
+  <tr><td align="center" style="padding:10px 8px 22px;">
+      ${buttons}
+  </td></tr>
+  ${note ? `<tr><td style="padding:0 8px 18px;font-family:Helvetica,Arial,sans-serif;font-size:12px;line-height:1.5;color:#5f7f9a;text-align:center;">${note}</td></tr>` : ''}
+</table>
+</body></html>`;
+}
+
+/** 3P partner creatives — never AM house artists (mira, redline, glass, …). */
+export const EXAMPLE_SPONSORED_PARTNERS = [
+  {
+    id: 'harborline',
+    fileName: 'harborline-night-glass.html',
+    clientName: 'Harborline Records',
+    artist: 'GLASS HARBOR',
+    eyebrow: 'HARBORLINE RECORDS',
+    heroTitle: 'Night Glass',
+    kicker: 'Deluxe vinyl · limited pressing · out this Friday',
+    color: '#1f8fd8',
+    mailGreeting: 'Hey [FirstName,fallback=Friend],',
+    paragraphs: [
+      'Glass Harbor spent a year tracking <em>Night Glass</em> live to tape — no click, no polish-for-polish’s-sake. The deluxe LP is a 180g pressing with a gatefold booklet, two unreleased B-sides, and a download of the full session notes.',
+      'Pre-order before this run sells through. Subscribers who order this week get the midnight-blue variant and an invite to the listening-room playback in Brooklyn.',
+      'The original analog reels stay in the Harborline vault. What you get is the record they mixed for the room: wide, a little dangerous, and louder than the streaming master.',
+    ],
+    ctas: [
+      { href: 'https://harborlinerecords.example/night-glass', label: 'Pre-order the vinyl' },
+      { href: 'https://harborlinerecords.example/night-glass#listen', label: 'Hear the title track' },
+    ],
+    campaignTitle: 'Night Glass — deluxe vinyl',
+    subjectIc: 'Glass Harbor drops Night Glass on deluxe vinyl',
+    subjectTld: 'The B-side of Night Glass is already iconic',
+    subjectBackstage: 'Night Glass vinyl + listening-room hold for Backstage',
+    preheader: 'Limited pressing. Pre-order the deluxe vinyl before it sells through.',
+    ctaUrl: 'https://harborlinerecords.example/night-glass',
+    lpCopy: 'Deluxe vinyl from Harborline. Pre-order Night Glass before this pressing sells through.',
+    note: 'Harborline Records · partner creative for Aftertone lists',
+  },
+  {
+    id: 'northroom',
+    fileName: 'northroom-after-dark.html',
+    clientName: 'Northroom Live',
+    artist: 'NORTHROOM LIVE',
+    eyebrow: 'NORTHROOM LIVE',
+    heroTitle: 'After Dark',
+    kicker: 'Four rooms · no festival tents · tickets live now',
+    color: '#c45a1a',
+    mailGreeting: 'Hey [FirstName,fallback=Friend],',
+    paragraphs: [
+      'Northroom booked the rooms we actually want to stand in — low ceilings, loud PAs, and a door time that is not a rumor.',
+      'After Dark is a four-date run. First two cities already moved. If you want the hold, grab it this week before the rooms pretend they are exclusive.',
+      'Subscriber lists get the early window. Same night, same stage, no openers we did not pick.',
+    ],
+    ctas: [
+      { href: 'https://northroom.example/after-dark', label: 'Get tickets' },
+      { href: 'https://northroom.example/after-dark#dates', label: 'See the dates' },
+    ],
+    campaignTitle: 'After Dark — live dates',
+    subjectIc: 'Northroom After Dark tickets are live',
+    subjectTld: 'Four rooms. After Dark. Tickets this week.',
+    subjectBackstage: 'After Dark holds for Backstage before the rooms fill',
+    preheader: 'Four rooms. Tickets are up. First two cities already moved.',
+    ctaUrl: 'https://northroom.example/after-dark',
+    lpCopy: 'After Dark is Northroom’s four-date run. Get tickets before the rooms fill.',
+    note: 'Northroom Live · partner creative for Aftertone lists',
+  },
+  {
+    id: 'coilpress',
+    fileName: 'coilpress-midnight-stock.html',
+    clientName: 'Coil Press',
+    artist: 'COIL PRESS',
+    eyebrow: 'COIL PRESS',
+    heroTitle: 'Midnight Stock',
+    kicker: '180g pressing · merch drop · ships this week',
+    color: '#6b4e9b',
+    mailGreeting: 'Hey [FirstName,fallback=Friend],',
+    paragraphs: [
+      'Coil Press cut Midnight Stock as a short run: 180g black, a printed inner, and the merch that actually matches the jacket.',
+      'This is a plant drop, not a drip campaign. Order this week and it ships from the same floor that pressed it.',
+      'The cassette bundle is limited. If you want the object, grab it with the vinyl — we will not reprint the first plate.',
+    ],
+    ctas: [
+      { href: 'https://coilpress.example/midnight-stock', label: 'Order the vinyl' },
+      { href: 'https://coilpress.example/midnight-stock#merch', label: 'Shop the merch' },
+    ],
+    campaignTitle: 'Midnight Stock — pressing drop',
+    subjectIc: 'Coil Press: Midnight Stock is on the plant floor',
+    subjectTld: 'The Midnight Stock merch actually matches the jacket',
+    subjectBackstage: 'Midnight Stock vinyl + cassette hold for Backstage',
+    preheader: 'Short-run vinyl and merch. Ships this week from the plant.',
+    ctaUrl: 'https://coilpress.example/midnight-stock',
+    lpCopy: 'Coil Press short-run vinyl and merch. Order Midnight Stock before the first plate is done.',
+    note: 'Coil Press · partner creative for Aftertone lists',
+  },
+  {
+    id: 'tidepool',
+    fileName: 'tidepool-first-listen.html',
+    clientName: 'Tidepool Radio',
+    artist: 'TIDEPOOL RADIO',
+    eyebrow: 'TIDEPOOL RADIO',
+    heroTitle: 'First Listen',
+    kicker: 'Premiere tonight · stream the session · add it to the board',
+    color: '#1a8f6e',
+    mailGreeting: 'Hey [FirstName,fallback=Friend],',
+    paragraphs: [
+      'Tidepool is premiering the First Listen session tonight — one take, no click, the mix they sent us for the room rather than the algorithm.',
+      'Stream it when the clock hits. If it belongs on your show or your playlist, the add link is in the letter — we kept the tracking honest.',
+      'We only write when there is something to play. Tonight there is.',
+    ],
+    ctas: [
+      { href: 'https://tidepool.example/first-listen', label: 'Stream the premiere' },
+      { href: 'https://tidepool.example/first-listen#add', label: 'Add it to the board' },
+    ],
+    campaignTitle: 'First Listen — premiere',
+    subjectIc: 'Tidepool premieres First Listen tonight',
+    subjectTld: 'One take. First Listen is on Tidepool tonight.',
+    subjectBackstage: 'First Listen session hold — stream then add',
+    preheader: 'Premiere tonight. Stream the session, then add it if it belongs.',
+    ctaUrl: 'https://tidepool.example/first-listen',
+    lpCopy: 'Tidepool Radio premieres First Listen tonight. Stream the session, then add it to the board.',
+    note: 'Tidepool Radio · partner creative for Aftertone lists',
+  },
+];
+
+function featuredHtmlFromPartnerSpec(spec) {
+  return buildFeaturedCreativeHtml({
+    title: spec.heroTitle,
+    eyebrow: spec.eyebrow,
+    artist: spec.artist,
+    kicker: spec.kicker,
+    color: spec.color,
+    greeting: spec.mailGreeting || 'Hey [FirstName,fallback=Friend],',
+    paragraphs: spec.paragraphs,
+    ctas: spec.ctas,
+    note: spec.note,
+  });
+}
+
+export function exampleSponsoredKey(rental) {
+  const file = String(rental?.fileName || '').replace(/\.html?$/i, '').toLowerCase();
+  if (file) return file;
+  return String(rental?.formData?.clientName || '').trim().toLowerCase();
+}
+
+/** Polished mock partner HTML — music-industry, list-ready for wrap/stamp. */
+export const EXAMPLE_SPONSORED_HTML = featuredHtmlFromPartnerSpec(EXAMPLE_SPONSORED_PARTNERS[0]);
+
+function partnerSpecFromOpts(opts = {}) {
+  if (opts.spec) return opts.spec;
+  if (opts.partnerId) {
+    return EXAMPLE_SPONSORED_PARTNERS.find((p) => p.id === opts.partnerId) || EXAMPLE_SPONSORED_PARTNERS[0];
+  }
+  return EXAMPLE_SPONSORED_PARTNERS[0];
+}
+
+/**
+ * Build a rental as if the user pasted/uploaded an example partner creative.
+ */
+export function createExampleSponsoredRental(opts = {}) {
+  const spec = partnerSpecFromOpts(opts);
+  const html = featuredHtmlFromPartnerSpec(spec);
+  const rental = createRentalFromFile(
+    { name: spec.fileName, size: html.length },
+    html,
+    { lists: opts.lists || ['setlist', 'bside', 'backstage'] },
+  );
+  rental.id = `rental-ex-${spec.id}`;
+  rental.partnerColor = spec.color;
+  rental.formData = {
+    ...rental.formData,
+    clientName: spec.clientName,
+    campaignTitle: spec.campaignTitle,
+    fromAlias: 'Aftertone Media',
+    subjectIc: spec.subjectIc,
+    subjectTld: spec.subjectTld,
+    subjectBackstage: spec.subjectBackstage,
+    preheader: spec.preheader,
+    landingPage: spec.ctaUrl,
+  };
+  return rental;
+}
+
+export function createExampleSponsoredSet(opts = {}) {
+  return EXAMPLE_SPONSORED_PARTNERS.map((spec) => createExampleSponsoredRental({ ...opts, spec }));
+}
+
+/** Add the partner example set without duplicating file names already in the picker. */
+export function mergeExampleSponsoredRentals(existing, opts = {}) {
+  const current = isolateSponsoredRentals(existing);
+  const have = new Set(current.map(exampleSponsoredKey).filter(Boolean));
+  const added = [];
+  for (const row of createExampleSponsoredSet(opts)) {
+    const key = exampleSponsoredKey(row);
+    if (have.has(key)) continue;
+    have.add(key);
+    added.push(row);
+  }
+  return { rentals: [...current, ...added], added };
 }

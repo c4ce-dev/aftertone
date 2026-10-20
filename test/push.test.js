@@ -89,17 +89,17 @@ await describe('push() — destination derivation', async () => {
     assert.equal(r.dryRun, true);
   });
 
-  await test('MB defaults to ic', async () => {
+  await test('AM defaults to ic', async () => {
     const c = makeCampaign('alf');
-    approveVariant(c, 'MB');
-    const r = await push(c, 'MB');
+    approveVariant(c, 'AM');
+    const r = await push(c, 'AM');
     assert.equal(r.destId, 'ic');
   });
 
   await test('opts.destId overrides default', async () => {
     const c = makeCampaign('alf');
-    approveVariant(c, 'MB');
-    const r = await push(c, 'MB', { destId: 'tld' });
+    approveVariant(c, 'AM');
+    const r = await push(c, 'AM', { destId: 'tld' });
     assert.equal(r.destId, 'tld');
   });
 

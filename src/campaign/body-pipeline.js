@@ -1,10 +1,9 @@
-// src/campaign/body-pipeline.js
-//
-// Single idempotent pipeline for body/ps HTML after extraction or batch apply.
-// Fixes missing hrefs, normalizes xlinks, sanitizes, stamps buttons, bolds links.
+// Named body pipeline. Recite these five stages:
+//   restore → normalize → link → cta → graphic
+// restore runs first when source-doc HTML is present (prepareCampaignHtmlForRender).
 
 import { sanitizeBodyLinks } from './sanitize.js';
-import { stripGreetingSignaturePs } from './render.js';
+import { stripGreetingSignaturePs } from './greeting.js';
 import {
   stampDonateButtons,
   isDonateCtaText,
@@ -17,9 +16,8 @@ import {
   wrapLinklessCtaLines,
   linkifyInlineCtaPhrases,
   normalizeUnderlineToBold,
-  syncXlinkAmountsFromText,
 } from './link-repair.js';
-import { amountFromCtaText, xlinkHref } from './xlink-utils.js';
+import { ctaTypeFromText, syncXlinkTypesFromText, xlinkHref } from './xlink-utils.js';
 import { normalizeBoldTags, restoreFormattingFromSource } from './format-restore.js';
 import { repairGraphicAnchors } from './graphic-apply.js';
 import { enforceLinkRegistry, injectMissingRegistryLinks } from './cta-enforce.js';
@@ -30,23 +28,21 @@ function stripTags(s) {
   return String(s || '').replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
 }
 
-/** Normalize xlink placeholder hrefs (trim, fix case). */
 export function normalizeXlinkHrefs(html) {
   if (!html) return '';
   return html.replace(/<a\b([^>]*?)>/gi, (tag, attrs) => {
     const hrefMatch = attrs.match(/href\s*=\s*(["'])([^"']*)\1/i);
     if (!hrefMatch) return tag;
     const raw = hrefMatch[2].trim();
-    const m = raw.match(/^xlink(\d*)x$/i);
+    const m = raw.match(/^xlink(?:-([a-z]+)|x)$/i);
     if (!m) return tag;
-    const fixed = m[1] ? `xlink${m[1]}x` : 'xlinkx';
+    const fixed = m[1] ? `xlink-${m[1].toLowerCase()}` : 'xlink-stream';
     if (fixed === raw) return tag;
     const nextAttrs = attrs.replace(hrefMatch[0], `href="${fixed}"`);
     return `<a${nextAttrs}>`;
   });
 }
 
-/** Add href="xlinkx" / xlinkNx to CTA anchors Claude left without a href. */
 export function repairDonateAnchors(html) {
   if (!html) return '';
   return html.replace(/<a\b([^>]*)>([\s\S]*?)<\/a>/gi, (full, attrs, inner) => {
@@ -54,17 +50,16 @@ export function repairDonateAnchors(html) {
     const href = hrefMatch?.[2]?.trim() ?? '';
     if (href && href !== '#' && !/^#+$/i.test(href)) return full;
     if (!isDonateCtaText(stripTags(inner))) return full;
-    const tag = xlinkHref(amountFromCtaText(stripTags(inner)));
+    const tag = xlinkHref(ctaTypeFromText(stripTags(inner)) || 'stream');
     const extra = attrs.trim() ? ` ${attrs.trim()}` : '';
     return `<a href="${tag}"${extra}>${inner}</a>`;
   });
 }
 
-/** Bold inline xlink anchors — skip already-stamped CTA button blocks (any theme color). */
 export function autoBoldDonateLinks(html) {
   if (!html) return html || '';
   return html.replace(/<a\b([^>]*)>([\s\S]*?)<\/a>/gi, (full, attrs, inner, offset, src) => {
-    const hrefMatch = attrs.match(/href\s*=\s*["'](xlink\d*x)["']/i);
+    const hrefMatch = attrs.match(/href\s*=\s*["'](xlink(?:-[a-z]+|x))["']/i);
     if (!hrefMatch) return full;
     if (ALREADY_BUTTON.test(attrs)) return full;
     const before = src.slice(Math.max(0, offset - 48), offset);
@@ -74,50 +69,70 @@ export function autoBoldDonateLinks(html) {
   });
 }
 
-/**
- * Full post-extraction body processing — same path for import, batch apply, re-save.
- *
- * @param {string} html
- * @param {{ stripGreeting?: boolean, stampButtons?: boolean, linkRegistry?: object[], theme?: { buttonColor?: string, buttonTextColor?: string } }} [opts]
- */
+function stageNormalize(html) {
+  let out = normalizeBoldTags(html);
+  out = normalizeUnderlineToBold(out);
+  out = removeEmptyParagraphs(out);
+  return out;
+}
+
+function stageLink(html, { linkRegistry, theme } = {}) {
+  let out = wrapLinklessCtaLines(html);
+  out = repairPlaceholderHrefs(out);
+  out = repairDonateAnchors(out);
+  out = normalizeXlinkHrefs(out);
+  out = sanitizeBodyLinks(out).html;
+  if (linkRegistry?.length) out = enforceLinkRegistry(out, linkRegistry, theme);
+  if (linkRegistry?.length) out = injectMissingRegistryLinks(out, linkRegistry, theme);
+  return out;
+}
+
+function stageCta(html, { theme, stampButtons, maxButtons, stripGreeting, primaryCta } = {}) {
+  let out = repairLinklessCtaParagraphs(html, theme);
+  out = linkifyInlineCtaPhrases(out);
+  if (stripGreeting) out = stripGreetingSignaturePs(out);
+  if (stampButtons) out = stampDonateButtons(out, { maxButtons, theme }).html;
+  out = syncXlinkTypesFromText(out, primaryCta || 'stream');
+  out = autoBoldDonateLinks(out);
+  return out;
+}
+
+function stageGraphic(html, { primaryCta } = {}) {
+  return repairGraphicAnchors(html, { ctaType: primaryCta || 'stream' });
+}
+
+export const BODY_PIPELINE_STAGES = [
+  { id: 'restore', label: 'Re-apply source-doc emphasis when stored' },
+  { id: 'normalize', label: 'Tags, underline→bold, empty paragraphs' },
+  { id: 'link', label: 'Placeholders, typed xlinks, registry, sanitize' },
+  { id: 'cta', label: 'Industry buttons from typed links' },
+  { id: 'graphic', label: 'Wrap body images with primary CTA' },
+];
+
 export function processCampaignBodyHtml(html, {
   stripGreeting = false,
   stampButtons = true,
   maxButtons = 2,
   linkRegistry = null,
+  primaryCta = 'stream',
   defaultDonationAmount = null,
   defaultDonationRecurring = false,
   theme = null,
 } = {}) {
+  void defaultDonationAmount;
+  void defaultDonationRecurring;
   let out = String(html || '');
-  out = normalizeBoldTags(out);
-  out = normalizeUnderlineToBold(out);
-  out = wrapLinklessCtaLines(out);
-  out = repairPlaceholderHrefs(out);
-  out = repairLinklessCtaParagraphs(out, theme);
-  if (linkRegistry?.length) out = enforceLinkRegistry(out, linkRegistry, theme);
-  out = repairDonateAnchors(out);
-  out = normalizeXlinkHrefs(out);
-  out = sanitizeBodyLinks(out).html;
-  if (linkRegistry?.length) out = injectMissingRegistryLinks(out, linkRegistry, theme);
-  out = linkifyInlineCtaPhrases(out);
-  if (stripGreeting) out = stripGreetingSignaturePs(out);
-  if (stampButtons) out = stampDonateButtons(out, { maxButtons, theme }).html;
-  out = syncXlinkAmountsFromText(out);
-  out = autoBoldDonateLinks(out);
-  out = repairGraphicAnchors(out, { amount: defaultDonationAmount, recurring: defaultDonationRecurring });
-  // Drop empty spacer <p>s everywhere — margins own all vertical spacing, so an
-  // empty paragraph only adds inconsistent gaps (most visibly above/below buttons).
+  out = stageNormalize(out);
+  out = stageLink(out, { linkRegistry, theme });
+  out = stageCta(out, { theme, stampButtons, maxButtons, stripGreeting, primaryCta });
+  out = stageGraphic(out, { primaryCta });
   out = removeEmptyParagraphs(out);
   return out;
 }
 
-/**
- * Idempotent link/bold/button repair before render (preview + export).
- * Re-applies mammoth emphasis when source HTML is stored on the campaign.
- */
 export function prepareCampaignHtmlForRender(html, {
   linkRegistry = null,
+  primaryCta = 'stream',
   defaultDonationAmount = null,
   defaultDonationRecurring = false,
   maxButtons = 2,
@@ -133,6 +148,7 @@ export function prepareCampaignHtmlForRender(html, {
     stampButtons: true,
     maxButtons,
     linkRegistry,
+    primaryCta,
     defaultDonationAmount,
     defaultDonationRecurring,
     theme,

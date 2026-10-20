@@ -19,12 +19,27 @@
 //   - It doesn't track timing (that's phaseState)
 //   - It doesn't save anything (it's pure — input → output)
 
-import { CLIENTS, PLACEHOLDER_GRAPHIC_URL, PLACEHOLDER_VIDEO_GRAPHIC_URL } from '../hub/clients.js';
+import {
+  CLIENTS,
+  PLACEHOLDER_GRAPHIC_URL,
+  PLACEHOLDER_VIDEO_GRAPHIC_URL,
+  buildMailingFooterHtml,
+  mailingAddressLines,
+  mailingFooterIsComplete,
+  resolveClientUrl,
+} from '../hub/clients.js';
 import { LISTS } from '../hub/lists.js';
 import { resolveVariant, labelFor } from './schema.js';
 import { flattenMergeTags } from '../tools/three-p-converter.js';
 import { prepareCampaignHtmlForRender } from './body-pipeline.js';
 import { XLINK_TOKEN_RE, xlinkHref } from './xlink-utils.js';
+import {
+  stripGreetingSignaturePs,
+  normalizeGreetingFallback,
+  stripPsPrefix,
+} from './greeting.js';
+
+export { stripGreetingSignaturePs, normalizeGreetingFallback, stripPsPrefix };
 
 // ──────────────────────────────────────────────────────────────────────────
 // Public API
@@ -34,7 +49,7 @@ import { XLINK_TOKEN_RE, xlinkHref } from './xlink-utils.js';
  * Render the canonical email HTML for a campaign variant.
  *
  * @param {object} campaign
- * @param {string} variantKey   — 'HF' | 'OHF' | 'MB' | '3P'
+ * @param {string} variantKey   — 'HF' | 'OHF' | 'AM' | '3P'
  * @param {object} [opts]
  * @param {string} [opts.destId] — explicit list id; if omitted, derived from
  *                                  variantKey + sourceId
@@ -76,9 +91,7 @@ export function render(campaign, variantKey, opts = {}) {
   const useRoadblock = explicitFormat === 'roadblock-16-9'
                     || (!explicitFormat && isVideo);
 
-  // Resolve a graphic URL — real upload, then layout-specific placeholder.
-  //   sidebar  → placeholder.png (portrait)
-  //   roadblock → placeholder_video.png (16:9 still)
+  // Resolve a graphic URL — real upload, then layout-specific gray fallback.
   const placeholderForLayout = useRoadblock
     ? PLACEHOLDER_VIDEO_GRAPHIC_URL
     : PLACEHOLDER_GRAPHIC_URL;
@@ -97,8 +110,7 @@ export function render(campaign, variantKey, opts = {}) {
   const ctx = {
     fname: `[FirstName,fallback=${greetingFallback}]`,
     greetingFallback,
-    defaultAmount: fields.defaultDonationAmount ?? 35,
-    defaultRecurring: !!fields.defaultDonationRecurring,
+    primaryCta: fields.primaryCta || 'stream',
     variantKey,
     destList,
     destId,
@@ -108,9 +120,7 @@ export function render(campaign, variantKey, opts = {}) {
   };
   const prepBase = {
     linkRegistry: fields.links || campaign.base?.links,
-    defaultDonationAmount:
-      fields.defaultDonationAmount ?? client.defaultDonationAmount ?? 35,
-    defaultDonationRecurring: !!fields.defaultDonationRecurring,
+    primaryCta: fields.primaryCta || campaign.base?.primaryCta || 'stream',
     sourceDocHtml: campaign.meta?.sourceDocHtml,
     // Without this, any CTA that hasn't already been stamped (e.g. a fresh
     // edit shown in the live preview before save) gets this safety-net pass's
@@ -196,7 +206,7 @@ export function render(campaign, variantKey, opts = {}) {
   let skipBodyGraphicInjection = heroOnly;
 
   if (heroLed) {
-    const href = buildSampleDonateUrl(ctx.defaultAmount, ctx, ctx.defaultRecurring);
+    const href = buildCtaUrl(ctx.primaryCta, ctx);
     if (heroGraphicUrl) {
       // Distinct hero asset — body still gets its own normal sidebar/
       // roadblock treatment below, using the regular campaign graphic.
@@ -224,7 +234,7 @@ export function render(campaign, variantKey, opts = {}) {
   }
 
   if (!bodyHasGraphic && !skipBodyGraphicInjection) {
-    const href = buildSampleDonateUrl(ctx.defaultAmount, ctx, ctx.defaultRecurring);
+    const href = buildCtaUrl(ctx.primaryCta, ctx);
     if (useRoadblock) {
       const inner =
         `<a href="${escapeAttr(href)}" style="text-decoration:none;">` +
@@ -263,8 +273,9 @@ export function render(campaign, variantKey, opts = {}) {
 
   // Resolve the href used by the header logo (and anywhere else we need a
   // single sample link for chrome elements that don't sit inside the body's
-  // xlinkx-replaced HTML).
-  const headerHref = buildSampleDonateUrl(ctx.defaultAmount, ctx, ctx.defaultRecurring);
+  // xlinkx-replaced HTML). If the campaign CTA is still a token rather than
+  // a real URL, fall back to the artist's Client URL.
+  const headerHref = resolveHeaderHref(buildCtaUrl(ctx.primaryCta, ctx), effectiveClient);
 
   // Build the canonical email table — extracted (user-inserted) roadblock
   // wins over auto-injection, since the user explicitly placed it.
@@ -307,7 +318,7 @@ export function render(campaign, variantKey, opts = {}) {
   // 3P exports go into third-party vendor templates. Those templates supply
   // their own page background — the #dddddd outer frame conflicts visually
   // and creates a hard edge inside their layouts. Drop the bg on both
-  // <body> and <center> for 3P. HF / OHF / MB still get the normal shell.
+  // <body> and <center> for 3P. HF / AM still get the normal shell.
   const isThreePShell = variantKey === '3P';
   const bodyStyle   = isThreePShell ? ''                                            : 'background-color:#dddddd;';
   const centerStyle = isThreePShell ? 'width:100%;table-layout:fixed;'              : 'width:100%;table-layout:fixed;background-color:#dddddd;';
@@ -368,16 +379,10 @@ function deriveDestId(campaign, variantKey) {
   switch (variantKey) {
     case 'HF':
       return client.houseListId; // own house
-    case 'OHF':
-      // LG-OMG only — sends to OMG's house
-      return client.crossHouseListId ?? null;
-    case 'MB':
-      // Default sponsored prospect = IC. Real campaigns may pick TLD instead.
-      // The Step 4 LP automator surfaces this choice; render() defaults to IC
-      // if not explicitly passed via opts.destId.
-      return 'ic';
+    case 'AM':
+      return 'setlist';
     case '3P':
-      return 'ic';
+      return 'setlist';
     default:
       return null;
   }
@@ -396,86 +401,25 @@ const XGRAPHIC_TOKEN = /xgraphicx/g;
 // Sendy/Mautic / Outlook will receive.
 // ──────────────────────────────────────────────────────────────────────────
 
-const PLATFORM_BY_CLIENT = {
-  omg:    'anedot',
-  alf:    'revv',
-  lg:     'anedot',
-  mfa:    'anedot',
-  ll:     'revv',
-  lg_omg: 'anedot',
-  nclu:   'winred',
-  hostem: 'anedot',  // Hostem pages live on Liberty Guard's Anedot account
-  // FW is mid-migration off revv.co onto Anedot (2026-08) — still revv for
-  // now. Flip this to 'anedot' (and add an anedotAccountSlugForClient entry)
-  // once their Anedot account is actually live.
-  fw:     'revv',
-};
-
-function anedotAccountSlugForClient(clientId) {
-  if (!clientId) return 'okeefemediagroup';
-  if (clientId === 'lg_omg') return 'liberty-guard';
-  if (clientId === 'omg')    return 'okeefemediagroup';
-  if (clientId === 'lg')     return 'liberty-guard';
-  if (clientId === 'mfa')    return 'moms';
-  if (clientId === 'hostem') return 'liberty-guard'; // shares LG's anedot
-  return clientId;
-}
-
-function donationBaseUrl(clientId) {
-  const platform = PLATFORM_BY_CLIENT[clientId] || 'anedot';
-  if (platform === 'winred') {
-    const slug = clientId === 'nclu' ? 'national-constitutional-law-union' : clientId;
-    return `https://secure.winred.com/${slug}/`;
-  }
-  if (platform === 'revv') {
-    if (clientId === 'alf') return 'https://donate.americanlibertyfund.com/';
-    if (clientId === 'll')  return 'https://loomered.revv.co/';
-    if (clientId === 'fw')  return 'https://freedomwatch.revv.co/'; // org name subdomain, not "fw"
-    return `https://${clientId}.revv.co/`;
-  }
-  return `https://secure.anedot.com/${anedotAccountSlugForClient(clientId)}/`;
-}
-
-// Prefix that goes before the campaign slug in the URL path:
-//   omg → "omg-", lg → "lg-", lg_omg → "lg-omg-", alf → "alf-", etc.
-function donationSlugPrefix(clientId) {
-  switch (clientId) {
-    case 'lg_omg': return 'lg-omg-';
-    case 'lg':     return 'lg-';
-    case 'omg':    return 'omg-';
-    case 'nclu':   return 'nclu-';
-    case 'alf':    return 'alf-';
-    case 'mfa':    return 'mfa-';
-    case 'll':     return 'll-';
-    case 'hostem': return 'lg-hostem-'; // Hostem pages live on Liberty Guard's Anedot account, so the path carries the lg- prefix too
-    default:       return `${clientId}-`;
-  }
-}
-
-// Suffix after the slug:  -hf | -ohf | -mb | -mb-{3pcode}
-function donationSlugSuffix(variantKey, threePCode) {
+function ctaSlugSuffix(variantKey, threePCode) {
   switch (variantKey) {
-    case 'HF':  return '-hf';
-    case 'OHF': return '-ohf';
-    case 'MB':  return '-mb';
-    case '3P':  return `-mb-${(threePCode || 'bm').toLowerCase()}`;
-    default:    return '';
+    case 'HF': return '-hf';
+    case 'AM': return '-am';
+    case '3P': return `-am-${(threePCode || 'pitch').toLowerCase()}`;
+    default: return '';
   }
 }
 
-function donationUtmMedium(variantKey, threePCode, destId) {
-  if (variantKey === '3P') return (threePCode || 'bm').toLowerCase();
-  // MB prospect sends: utm_campaign=mb already; medium = list (ic | tld).
-  if (variantKey === 'MB' && destId) return String(destId).toLowerCase();
-  return variantKey.toLowerCase(); // hf | ohf
+export function resolveHeaderHref(ctaHref, client) {
+  const href = String(ctaHref || '').trim();
+  if (/^https?:\/\//i.test(href)) return href;
+  return resolveClientUrl(client) || href || 'xlinkx';
 }
 
-function donationUtmCampaign() {
-  // App-wide rule: utm_campaign is ALWAYS 'mb' for campaigns we generate.
-  // The only exception is rentals (where URLs come from the rental creative
-  // verbatim and are never constructed here), so the variantKey doesn't
-  // change this — even HF/OHF house sends use utm_campaign=mb.
-  return 'mb';
+function ctaUtmMedium(variantKey, threePCode, destId) {
+  if (variantKey === '3P') return (threePCode || 'pitch').toLowerCase();
+  if (variantKey === 'AM' && destId) return String(destId).toLowerCase();
+  return variantKey.toLowerCase();
 }
 
 /**
@@ -483,24 +427,15 @@ function donationUtmCampaign() {
  * Used by substitutePlaceholders to resolve xlinkx / xlinkNx into the real
  * link the recipient will click in the rendered email.
  */
-function buildSampleDonateUrl(amount, ctx, recurring = false) {
+function buildCtaUrl(ctaType, ctx) {
   const c = ctx.campaign;
-  if (!c) return xlinkHref(amount, recurring);
-  const clientId = c.sourceId;
-  const base = donationBaseUrl(clientId);
-  const prefix = donationSlugPrefix(clientId);
+  const type = ctaType || ctx.primaryCta || 'stream';
+  if (!c) return xlinkHref(type);
   const slug = (c.slug || 'campaign').toLowerCase().replace(/\s+/g, '-');
-  const suffix = donationSlugSuffix(ctx.variantKey, ctx.threePCode);
-  const utmMedium = donationUtmMedium(ctx.variantKey, ctx.threePCode, ctx.destId);
-  const utmCampaign = donationUtmCampaign();
-  const amt = (amount && Number(amount) > 0) ? Number(amount) : (ctx.defaultAmount || 35);
-  const path = `${prefix}${slug}${suffix}`;
-  const utmSource = `${prefix}${slug}`;
-  // xlink…recurring → monthly gift. The donation platforms read `frequency`
-  // off the query string, so a recurring token differs from a one-time one by
-  // this parameter alone; everything else about the link is identical.
-  const freq = recurring ? '&frequency=monthly' : '';
-  return `${base}${path}?utm_source=${utmSource}&utm_medium=${utmMedium}&utm_campaign=${utmCampaign}&amount=${amt}${freq}`;
+  const suffix = ctaSlugSuffix(ctx.variantKey, ctx.threePCode);
+  const utmMedium = ctaUtmMedium(ctx.variantKey, ctx.threePCode, ctx.destId);
+  const path = `${c.sourceId}-${slug}${suffix}`;
+  return `https://go.aftertone.demo/${path}?cta=${type}&utm_source=${c.sourceId}-${slug}&utm_medium=${utmMedium}&utm_campaign=am`;
 }
 
 /**
@@ -543,8 +478,8 @@ function substitutePlaceholders(html, ctx) {
   // `recurring` suffix. It has to be one pass — a separate bare-xlinkx sweep
   // would match the `xlinkx` inside `xlinkxrecurring` and strand the suffix as
   // literal text after the resolved URL.
-  let out = html.replace(XLINK_TOKEN_RE, (_, n, recurring) =>
-    buildSampleDonateUrl(n || ctx.defaultAmount, ctx, !!recurring));
+  let out = html.replace(XLINK_TOKEN_RE, (_, type) =>
+    buildCtaUrl(type || ctx.primaryCta || 'stream', ctx));
 
   // xgraphicx — always resolves to a real (or placeholder) graphic URL so the
   // preview shows actual imagery instead of a literal "xgraphicx" string.
@@ -575,12 +510,12 @@ function substitutePlaceholders(html, ctx) {
 // Clients may override the copy via `unsubHeaderHtml` on their registry entry
 // (see src/hub/clients.js), but ONLY for house sends — the recipient is that
 // client's own subscriber there, so "Not interested in X updates?" makes
-// sense. On a prospect send (MB → IC/TLD) the recipient is subscribed to the
+// sense. On a prospect send (AM → IC/TLD) the recipient is subscribed to the
 // LIST, not whichever client is sponsoring today's creative, so this always
 // stays the generic, list-owned copy regardless of client.
 const DEFAULT_UNSUBSCRIBE_HEADER_TEXT =
-  'We appreciate your subscription to our alerts and updates.<br>' +
-  'To be removed from this list, <strong><a href="[unsubscribe]" style="text-decoration:underline;color:#3737ef;">unsubscribe here</a></strong>.';
+  'Thanks for being on this list.<br>' +
+  'Don\'t want these emails? <strong><a href="[unsubscribe]" style="text-decoration:underline;color:#111111;font-weight:700;">Unsubscribe</a></strong>.';
 
 function renderUnsubscribeHeader(client, isProspect) {
   const inner = (!isProspect && client?.unsubHeaderHtml) || DEFAULT_UNSUBSCRIBE_HEADER_TEXT;
@@ -768,7 +703,7 @@ function buildEmailTable({ client, fields, bodySegments, psHtml, isProspect, des
   // Hero (heroHtml set) and the client logo (renderClientHeader) are two
   // separate components — hero-led stacks them (hero on top, logo below,
   // still both before the greeting), it doesn't replace one with the other.
-  // The sponsor-bar decision (MB prospect sends) is orthogonal to both.
+  // The sponsor-bar decision (AM prospect sends) is orthogonal to both.
   const identityHeader = heroHtml
     ? renderHeroHeader(heroHtml) + renderClientHeader(client, headerHref, { afterSponsorBar: false })
     : renderClientHeader(client, headerHref, { afterSponsorBar: showSponsorBar });
@@ -792,7 +727,7 @@ function buildEmailTable({ client, fields, bodySegments, psHtml, isProspect, des
   // Footer composition:
   //   • 3P    → metallic graphic footer only (no IC/TLD list footer, no house unsub block)
   //   • HF/OHF → client metallic footer img (if any) + the HOUSE OWNER's footer
-  //   • MB    → client metallic footer img (if any) + list-specific footer (IC / TLD)
+  //   • AM    → client metallic footer img (if any) + list-specific footer (IC / TLD)
   const metallic = client.metallicFooterImg
     ? `<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0"><tr><td align="center" style="line-height:0;margin:0;padding:0;">
        <a href="${escapeAttr(headerHref)}"><img alt="${escapeAttr(client.displayName)}" src="${escapeAttr(client.metallicFooterImg)}" width="100%" style="display:block;border:0;outline:none;max-width:600px;"></a>
@@ -806,10 +741,8 @@ function buildEmailTable({ client, fields, bodySegments, psHtml, isProspect, des
     // separate branded component (just an image + link) — it rides along on
     // 3P. Clients without a metallicFooterImg get an empty footer here.
     footerBlock = metallic;
-  } else if (isProspect && destList?.footerHtml) {
+  } else if (isProspect && mailingFooterIsComplete(destList?.footerHtml)) {
     footerBlock = metallic + destList.footerHtml;
-  } else if (listClient.houseFooterHtml) {
-    footerBlock = metallic + listClient.houseFooterHtml;
   } else {
     footerBlock = metallic + renderFooter(listClient, destList, isProspect);
   }
@@ -952,12 +885,19 @@ function renderSignature(client) {
 }
 
 function renderFooter(client, destList, isProspect) {
-  // footerAddress may contain HTML (e.g. multi-line `&copy; ... <br> address`),
-  // so don't escape — the registry value is trusted authored content.
-  const address = isProspect
-    ? destList?.addressFooter ?? client.footerAddress
-    : client.footerAddress;
-  return `<div style="font-size:11px;color:#888;line-height:1.5;text-align:center;">${address ?? ''}<br><a href="#" style="color:#888;">Unsubscribe</a></div>`;
+  if (isProspect && mailingFooterIsComplete(destList?.footerHtml)) return destList.footerHtml;
+  if (mailingFooterIsComplete(client?.houseFooterHtml)) return client.houseFooterHtml;
+  const org = client?.displayName || destList?.displayName || 'Aftertone Media';
+  return buildMailingFooterHtml({
+    organization: org,
+    addressLines: mailingAddressLines(
+      org,
+      client?.city || 'New York, NY 10013',
+      client?.addressLine1,
+      client?.addressLine2,
+    ),
+    linkColor: client?.brandColor || client?.linkColor || '#111111',
+  });
 }
 
 /** Inline a client's link color onto <a> tags that don't already set their own. */
@@ -1019,109 +959,6 @@ function escapeAttr(s) {
   return escapeHtml(s).replace(/"/g, '&quot;');
 }
 
-// ──────────────────────────────────────────────────────────────────────────
-// Strip-baked-in greeting/signature/P.S. — ported from signal-end-game.html
-// (`stripGreetingSignaturePs`). Doc extraction often leaves a sign-off,
-// signature lines, and a P.S. paragraph at the END of the extracted body
-// (because the source .docx had them inline). Render builds its OWN
-// greeting/signature/P.S. scaffold around the body, so without this we
-// double up — visible as "For truth, James O'Keefe, OMG" + the canonical
-// "In Truth, [sig], James O'Keefe, Founder and CEO, OMG" stacked, and a
-// "P.S." label followed by another "P.S. ..." paragraph.
-// ──────────────────────────────────────────────────────────────────────────
-
-const SIGN_OFFS = [
-  'For the truth', 'For truth', 'In Truth', 'In Vigilance',
-  'Sincerely', 'Talk Soon',
-  'With Respect and Gratitude', 'With Respect', 'For Justice',
-  'For Liberty', 'Best Regards', 'Best', 'Regards', 'Yours truly',
-  'Standing with you', 'With Vigilance', 'For Faith, Family, and Freedom',
-];
-
-function signOffAlt() {
-  return SIGN_OFFS.map((s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|');
-}
-
-export function stripGreetingSignaturePs(bodyHtml, hints = {}) {
-  if (!bodyHtml) return '';
-  let s = bodyHtml;
-
-  // 1. Leading greeting ("Dear FNAME,", "[FirstName,fallback=...],", "Hello X,")
-  s = s.replace(
-    /^(\s*(?:<br\s*\/?>\s*)*)<(p|div|span|strong|em|u)[^>]*>\s*(?:Dear|Hello|Hi|Hey)\s+(?:FNAME|\[FirstName[^\]]*\]|[^,<]{1,60}),\s*<\/\2>\s*(?:<br\s*\/?>\s*)*/i,
-    '$1',
-  );
-  s = s.replace(
-    /^(\s*(?:<br\s*\/?>\s*)*)(?:Dear|Hello|Hi|Hey)\s+(?:FNAME|\[FirstName[^\]]*\]|[^,<\n]{1,60}),\s*(?:<br\s*\/?>\s*)*/i,
-    '$1',
-  );
-
-  // 2. Trailing P.S. block (paragraph form OR plain-text "P.S. ...")
-  s = s.replace(
-    /(<p[^>]*>\s*(?:<[^>]+>\s*)*P\.?\s*S\.?\b[\s\S]*?<\/p>)(\s*<[^>]+>)*\s*$/i,
-    '',
-  );
-
-  // 3. Trailing signature block — strips from first sign-off line through end.
-  const group = signOffAlt();
-  s = s.replace(
-    new RegExp(
-      `(<p[^>]*>\\s*(?:<[^>]+>\\s*)*(?:${group}),?\\s*(?:<\\/[^>]+>\\s*)*<\\/p>[\\s\\S]*)$`,
-      'i',
-    ),
-    '',
-  );
-  // Plain-text variant (no wrapping <p>)
-  s = s.replace(
-    new RegExp(`(\\s*(?:<br\\s*\\/?>\\s*)*(?:${group}),[\\s\\S]*)$`, 'i'),
-    '',
-  );
-
-  // 4. Trailing signature image + name/title lines (common in docx extraction).
-  if (hints.senderName) {
-    const esc = String(hints.senderName).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-    s = s.replace(
-      new RegExp(
-        `(\\s*<p[^>]*>\\s*(?:<[^>]+>\\s*)*<img[^>]*>[\\s\\S]*?</p>\\s*)+$`,
-        'i',
-      ),
-      '',
-    );
-    s = s.replace(
-      new RegExp(
-        `(\\s*<p[^>]*>\\s*(?:<[^>]+>\\s*)*${esc}[\\s\\S]*?</p>(?:\\s*<p[^>]*>[\\s\\S]*?</p>)*)\\s*$`,
-        'i',
-      ),
-      '',
-    );
-  }
-
-  // Clean up trailing <br> cascades
-  s = s.replace(/(<br\s*\/?>\s*){2,}$/i, '');
-  return s.trim();
-}
-
-/** FName merge-tag fallback only — not "Dear Patriot", just "Patriot". */
-export function normalizeGreetingFallback(raw) {
-  let s = String(raw || '').trim();
-  // Defensive: if an already-rendered merge tag ended up in this field
-  // (e.g. exported HTML pasted back into the greeting input), pull out just
-  // the fallback value instead of stripping its comma and letting render()
-  // wrap the mangled remainder in a second tag — that's how you get
-  // "[FirstName,fallback=[FirstNamefallback=Patriot]]" instead of a name.
-  // Looped (not just once) so an already-doubly-nested value from before
-  // this fix existed still unwraps all the way down to the real name.
-  for (let i = 0; i < 3; i++) {
-    const tagMatch = s.match(/\[\s*FirstName\s*,?\s*fallback\s*=\s*(.*)\]\s*$/i);
-    if (!tagMatch) break;
-    s = tagMatch[1].trim();
-  }
-  s = s.replace(/[,.\s]+$/, '').trim();
-  s = s.replace(/^(?:dear|hello|hi|hey)\s+/i, '').trim();
-  s = s.replace(/,/g, '').trim();
-  return s;
-}
-
 function formatPsBlock(psHtml) {
   if (!psHtml) return '';
   const trimmed = psHtml.trim();
@@ -1136,27 +973,4 @@ function formatPsBlock(psHtml) {
     return trimmed.replace(/^(\s*<p[^>]*>)/i, '$1P.S. ');
   }
   return `<p style="font-size:15px;line-height:1.5;margin:1em 0 0;">${alreadyPrefixed ? trimmed : `P.S. ${trimmed}`}</p>`;
-}
-
-export function stripPsPrefix(psHtml) {
-  if (!psHtml) return '';
-  let s = psHtml.trim();
-  for (let i = 0; i < 6; i++) {
-    const before = s;
-    s = s.replace(
-      /^(<p[^>]*>\s*(?:<(?:strong|em|b|i|span|u)[^>]*>\s*)*)P\.?\s*S\.?[:.\s\u00a0—–-]+/i,
-      '$1',
-    );
-    s = s.replace(/^P\.?\s*S\.?[:.\s\u00a0—–-]+/i, '');
-    if (s === before) break;
-  }
-  const group = signOffAlt();
-  s = s.replace(
-    new RegExp(
-      `(<p[^>]*>\\s*(?:<[^>]+>\\s*)*(?:${group}),?\\s*(?:<\\/[^>]+>\\s*)*<\\/p>[\\s\\S]*)$`,
-      'i',
-    ),
-    '',
-  );
-  return s.trim();
 }

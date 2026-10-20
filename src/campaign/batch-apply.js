@@ -10,6 +10,7 @@ import { ensureCampaignLinks } from './link-repair.js';
 import { restoreFormattingFromSource } from './format-restore.js';
 import { normalizeGreetingFallback } from './render.js';
 import { ensureVariant, getAvailableListCodes } from './schema.js';
+import { isPlaceholderGraphicUrl } from './graphic-apply.js';
 
 function pickSubjectText(base) {
   const subjects = base?.subjects;
@@ -21,11 +22,6 @@ function pickSubjectText(base) {
   }
   return subjects[0]?.text ?? '';
 }
-
-const PLACEHOLDER_URLS = new Set([
-  'http://eimagesrv.wpengine.com/email/placeholder.png',
-  'http://eimagesrv.wpengine.com/email/placeholder_video.png',
-]);
 
 /** Kebab-case slug for batch edits. */
 export function normalizeBatchSlug(raw) {
@@ -98,7 +94,7 @@ export function buildBatchDraft(campaign, { layoutManual = false } = {}) {
   const ftp = (!g.isPlaceholder && g.ftpUrl) ? g.ftpUrl : '';
   const defaultSubjectId = campaign.base?.defaultSubjectId || campaign.base?.subjects?.[0]?.id || '';
   const draft = {
-    sourceId: campaign.sourceId || 'omg',
+    sourceId: campaign.sourceId || 'mira',
     slug: campaign.slug || '',
     layoutManual,
     greeting: normalizeGreetingFallback(campaign.base?.greeting) || 'Friend',
@@ -170,8 +166,7 @@ export function applyBatchDraft(campaign, draft) {
     campaign.lpConfig = campaign.lpConfig || {};
     campaign.lpConfig.listCodes = getAvailableListCodes(draft.sourceId);
     ensureVariant(campaign, 'HF');
-    ensureVariant(campaign, 'MB');
-    if (draft.sourceId === 'lg_omg') ensureVariant(campaign, 'OHF');
+    ensureVariant(campaign, 'AM');
   }
 
   const slug = normalizeBatchSlug(draft.slug);
@@ -186,7 +181,7 @@ export function applyBatchDraft(campaign, draft) {
 
   campaign.graphic = campaign.graphic || {};
   const v = String(draft.graphicFtp || '').trim();
-  if (!v || PLACEHOLDER_URLS.has(v)) {
+  if (isPlaceholderGraphicUrl(v)) {
     campaign.graphic.ftpUrl = null;
     campaign.graphic.isPlaceholder = true;
   } else {

@@ -1,4 +1,13 @@
-import { CLIENTS } from '../hub/clients.js';
+import {
+  CLIENTS,
+  EXAMPLE_GRAPHIC_URL,
+  EXAMPLE_VIDEO_GRAPHIC_URL,
+  artist as createArtistRecord,
+  normalizeHexColor,
+  defaultClientUrl,
+  resolveClientUrl,
+  rebuildHouseFooterHtml,
+} from '../hub/clients.js';
 import { LISTS } from '../hub/lists.js';
 import {
   createCampaign,
@@ -6,10 +15,15 @@ import {
   ensureVariant,
   setVariantOverride,
   markStepDone,
+  approveVariant,
   approveCampaign,
+  applySourceClient,
   getAvailableListCodes,
   THREE_P_CODES,
+  WORK_LANES,
   buildTitle,
+  isWrittenFor,
+  toggleWrittenFor,
 } from '../campaign/schema.js';
 import {
   render,
@@ -26,41 +40,21 @@ import {
 import { push } from '../campaign/push.js';
 import { sanitizeCampaignBody, summarizeLinkReport } from '../campaign/sanitize.js';
 import { processCampaignBodyHtml } from '../campaign/body-pipeline.js';
-import { buildEmailButtonHtml, buildAmountGridHtml, STAMPED_BUTTON_MARKER } from '../campaign/button-stamp.js';
+import { buildEmailButtonHtml, buildAmountGridHtml, STAMPED_BUTTON_MARKER, rethemeStampedButtons } from '../campaign/button-stamp.js';
 import { applyExtractionToCampaign } from '../campaign/extract-apply.js';
-import {
-  parseDonorBureauPaste,
-  addMediaBridgeTracking,
-  createRentalFromFile,
-  applyParseToRental,
-  subjectForRentalList,
-  wrapSponsoredRentalForList,
-  validateRentalForPush,
-} from '../campaign/rentals.js';
-import {
-  convertMbHtmlToAllThreeP,
-  extractUniqueHrefs,
-  rewriteDonationUrlForCode,
-  deriveCampaignFilenameParts,
-  buildThreePFilename,
-} from '../tools/three-p-converter.js';
+import { lpDraftFromCampaign, applyLpDraftToCampaign, renderLandingPageHtml } from '../campaign/lp-page.js';
 import { buildZip } from '../tools/zip.js';
+import { CAPTION_DEFAULTS } from '../tools/graphic-caption.js';
+import { pitchView, captionView, wireToolsPanel, pitchFieldsFromCampaign } from './tools-panel.js';
+import { rentalsView, wireDistributionPanel } from './distribution-panel.js';
 import {
-  extractBodyText,
-  buildVendorPitch,
-} from '../tools/vendor-pitch.js';
-import {
-  splitCaptionLines,
-  captionCountLabel,
-  lintCaption,
-  CAPTION_DEFAULTS,
-} from '../tools/graphic-caption.js';
-import {
-  buildMbIcTldExportFiles,
+  buildAmProspectExportFiles,
   buildAllThreePExportFiles,
   buildCampaignAiExportBundle,
 } from '../campaign/export-variants.js';
 import { store } from '../lib/store.js';
+import { seedDemoCampaigns, buildSampleCampaignForClient, hydrateSampleLp } from '../campaign/seed-campaigns.js';
+import { isolateHouseCampaigns, isHouseCampaignRecord, isolateSponsoredRentals, mergeExampleSponsoredRentals } from '../campaign/rentals.js';
 import {
   SENDY_ENDPOINT,
   allowedSendyListsForCampaign,
@@ -73,7 +67,6 @@ import {
   buildVendorEmail,
   sendyListSlugForVariant,
 } from './campaign-ui-helpers.js';
-import { batchView, wireBatchPanel } from './batch-panel.js';
 import {
   hydrateBatchState,
   persistBatchState,
@@ -83,16 +76,42 @@ import {
 } from './batch-persist.js';
 
 const _batchHydrated = hydrateBatchState();
+seedDemoCampaigns(store);
+
+function applyHubOverrides() {
+  const extra = store.meta.get('extraClients') || [];
+  for (const rec of extra) {
+    if (rec?.id && !CLIENTS[rec.id]) CLIENTS[rec.id] = rec;
+  }
+  const clientPatches = store.meta.get('clientOverrides') || {};
+  for (const [id, patch] of Object.entries(clientPatches)) {
+    if (CLIENTS[id] && patch && typeof patch === 'object') Object.assign(CLIENTS[id], patch);
+  }
+  for (const rec of Object.values(CLIENTS)) {
+    if (rec?.brandColor) rec.brandColor = normalizeHexColor(rec.brandColor, rec.brandColor);
+    if (!rec.url) rec.url = resolveClientUrl(rec);
+    rebuildHouseFooterHtml(rec);
+  }
+  const listPatches = store.meta.get('listOverrides') || {};
+  for (const [id, patch] of Object.entries(listPatches)) {
+    if (LISTS[id] && patch && typeof patch === 'object') Object.assign(LISTS[id], patch);
+  }
+}
+applyHubOverrides();
 
 const state = {
   tab: 'home',
   activeCampaignId: store.meta.get('activeCampaignId') || null,
   variantKey: 'HF',
   campaignFilter: 'all',
-  clientsSubtab: 'registry',
-  registryDetail: null,      // { type:'client'|'list', id } — focused registry detail
+  registryDetail: (() => {
+    try { return JSON.parse(sessionStorage.getItem('aftertone.registryDetail') || 'null'); }
+    catch { return null; }
+  })(),
+  regOnboard: false,
+  regAddCode: false,
   newSheetOpen: false,
-  newSheetClient: store.meta.get('newSheetClient') || 'omg', // remember last-used client
+  newSheetClient: store.meta.get('newSheetClient') || 'mira',
   newSheetSlug: '',
   newSheetFileName: '',
   newSheetFile: null, // File object kept across re-renders
@@ -108,57 +127,70 @@ const state = {
   batchGfxPaste: _batchHydrated.batchGfxPaste,
   batchSelectedIds: _batchHydrated.batchSelectedIds, // Set — bulk edit scope
   campaignSelectedIds: _batchHydrated.campaignSelectedIds, // Set — campaigns tab multi-select
-  returnTab: null, // where editor back-nav returns ('batch' | 'campaigns' | 'home')
-  // Editor preview cyclers — which sub-destination to render under MB / 3P
-  previewMbDestId: 'ic',     // 'ic' | 'tld'
+  returnTab: null, // where editor back-nav returns ('campaigns' | 'home')
+  // Editor preview cyclers — which sub-destination to render under AM / 3P
+  previewAmDestId: 'setlist', // 'setlist' | 'bside'
   previewThreePCode: null,   // one of THREE_P_CODES, lazy-init to first code
   editingTitle: false,       // when true, the title chip swaps to an inline input
   editorAssist: null,        // null | 'pitch' | 'caption' — inline Claude tool in the editor
-  editorLp: false,           // when true, the editor shows the "open 3P LP pages" panel
+  assistTab: null,           // 'pitch' | 'caption' | 'lp' — live-preview tab
+  editorLp: false,           // unused — Edit LP now jumps to the LP tab
   lpTemplates: null,         // lp/templates.json, fetched once for the LP panel
   lpSaveMsg: '',             // transient "saved" confirmation for the LP panel
-  lpRef: 'HF',               // which configured page (HF|MB) to copy 3P content from
+  lpRef: 'HF',               // which configured page (HF|AM) to copy 3P content from
   // Campaign-picker sheet (opened from Home quick-action orb tiles).
   // null = closed. When set, holds the pending tile id ('html'|'lp'|'gfx'|'push').
   pickCampaignFor: null,
 
   // ── Rentals batch state ──────────────────────────────────────────────
   // Saved rentals — array of rental records (createRentalFromFile shape)
-  rentals: store.meta.get('rentalsV2') || [],
+  rentals: (() => {
+    const isolated = isolateSponsoredRentals(store.meta.get('rentalsV2') || []);
+    const raw = store.meta.get('rentalsV2');
+    if (Array.isArray(raw) && raw.length !== isolated.length) store.meta.set('rentalsV2', isolated);
+    if (isolated.length) return isolated;
+    const seeded = mergeExampleSponsoredRentals([], { lists: ['setlist', 'bside', 'backstage'] }).rentals;
+    store.meta.set('rentalsV2', seeded);
+    return seeded;
+  })(),
   // Wizard-style intake state for new rental files (pre-save scratchpad)
   rentalDraft: store.meta.get('rentalDraft') || {
-    lists: ['ic', 'tld'],
-    vendor: 'donorbureau',
-    donorBureauPaste: '',
-    olympic: { sponsor: '', creativeId: '', subject: '', fromAlias: '', landing: '', preview: '' },
+    lists: ['setlist', 'bside', 'backstage'],
   },
-  rentalBusy: false, // true while files are being read/parsed/sent
-  rentalLog: '', // last status line shown to the user
-  // When set, the rental row with that id shows an inline IC+TLD preview iframe
+  rentalBusy: false,
+  rentalLog: '',
   rentalPreviewId: null,
+  distReport: null,
+  deploySim: null,
 
-  // ── Tools tab state ──────────────────────────────────────────────────
-  // Which tool is open in the Tools menu.
-  toolsActive: store.meta.get('toolsActive') || 'converter', // 'converter' | 'pitch'
-  // MB → 3P converter
-  threePInput: store.meta.get('threePInput') || '', // last paste, persisted
-  threePResults: null, // { AV: { html, report }, BM: {…}, … } when converted
-  threePExpandedCode: null, // which code's preview iframe is open
-  // 3P Vendor Pitch (Claude-powered). Draft persists across reloads. The pasted
-  // creative (HTML or plain text) IS the body-copy source; sender/subject/preview
-  // are entered manually (or filled from a picked campaign).
+  toolsActive: store.meta.get('toolsActive') || 'converter',
+  variant: {
+    source: 'paste',
+    inputHtml: '',
+    campaignId: null,
+    destIds: ['setlist', 'bside', 'backstage'],
+    ...(store.meta.get('variantDraft') || {}),
+    results: (() => {
+      try { return JSON.parse(sessionStorage.getItem('aftertone.variantResults') || 'null'); }
+      catch { return null; }
+    })(),
+    expandedId: null,
+  },
   pitch: {
     ...{
-      source: 'paste',        // 'paste' | 'campaign'
-      inputHtml: '',          // pasted creative (HTML or plain text)
+      source: 'paste',
+      inputHtml: '',
       campaignId: null,
-      greeting: 'Good morning,',
+      audience: 'all',
+      projectId: null,
+      extraNotes: '',
+      greeting: 'Hi there,',
       sender: '',
       subject: '',
       preview: '',
-      signoff: 'Chris',
-      subjectMode: 'single',  // 'single' | 'options'
-      subjectOptions: [],     // Claude-proposed options (options mode)
+      signoff: 'Aftertone',
+      subjectMode: 'single',
+      subjectOptions: [],
       blurb: '',
       feedback: '',
     },
@@ -176,9 +208,13 @@ const state = {
       source: 'paste',       // 'paste' | 'campaign'
       inputHtml: '',
       campaignId: null,
+      projectId: null,
       mustHaves: '',         // non-negotiables the caption must carry
-      cta: '',               // real series CTA (line 2), not "DONATE"
+      cta: '',               // real series CTA (line 2), industry — listen / tickets
+      tone: 'all',
+      imageMode: 'describe',
       imageContext: '',      // which still/frame is being set
+      customDraft: '',
       maxChars: CAPTION_DEFAULTS.maxChars,
       maxLines: CAPTION_DEFAULTS.maxLines,
       options: [],
@@ -213,9 +249,9 @@ function lpSlugPrefix(sourceId) {
 function lpSlugSuffix(code) {
   const c = String(code).toUpperCase();
   if (c === 'HF') return '-hf';
-  if (c === 'MB') return '-mb';
+  if (c === 'AM') return '-am';
   if (c === 'OHF') return '-ohf';
-  return `-mb-${String(code).toLowerCase()}`; // 3P vendor codes
+  return `-am-${String(code).toLowerCase()}`; // 3P vendor codes
 }
 /** Build clone rows for a set of list codes against one client/type template. */
 function lpResolveRows(t, type, account, codes, campaign, prefix) {
@@ -233,7 +269,7 @@ function lpResolveRows(t, type, account, codes, campaign, prefix) {
 }
 /**
  * Resolve a campaign's clonable Anedot LP targets — the primary house/prospect
- * pages (HF, MB, and OHF for LG-OMG) AND the 3P vendor pages — using the
+ * pages (HF, AM, and OHF for LG-OMG) AND the 3P vendor pages — using the
  * campaign's type (video vs standard, falling back to standard).
  */
 function lpPagesForCampaign(c, templates) {
@@ -246,7 +282,7 @@ function lpPagesForCampaign(c, templates) {
   const isVideo = !!(c.lpConfig?.youtubeUrl || c.type === 'video');
   const type = isVideo && t.video && Object.keys(t.video).length ? 'video' : 'standard';
   const prefix = lpSlugPrefix(c.sourceId);
-  const primaryCodes = ['HF', 'MB', ...(c.sourceId === 'lg_omg' ? ['OHF'] : [])];
+  const primaryCodes = ['HF', 'AM', ...(c.sourceId === 'lg_omg' ? ['OHF'] : [])];
   return {
     key, account, type, missing: false,
     primary: lpResolveRows(t, type, account, primaryCodes, c, prefix),
@@ -263,7 +299,7 @@ function editorLpPanel(c) {
   const { account, type, primary, threeP, missing, key } = lpPagesForCampaign(c, state.lpTemplates);
   if (missing) {
     return `<div class="ed-section" style="border:1px solid #cdd9e8;border-radius:10px;padding:4px 12px 12px">
-      <div class="ed-section-h"><h3>LP · clone pages</h3><button class="qa-tbtn" id="editor-lp-close">Close ✕</button></div>
+      <div class="ed-section-h"><h3>LP</h3><button class="qa-tbtn" id="editor-lp-close">Close ✕</button></div>
       <p class="qa-help" style="color:#b00">No LP templates for <strong>${escapeHtml(key)}</strong> in lp/templates.json (or no Anedot account set). Add them in the file, then reload.</p>
     </div>`;
   }
@@ -293,21 +329,21 @@ function editorLpPanel(c) {
       </div>
       ${rows.map(row).join('')}`;
   };
-  // "Copy 3P from" reference — pick HF or MB; the button opens that configured
+  // "Copy 3P from" reference — pick HF or AM; the button opens that configured
   // page so you can copy its content into each 3P clone.
-  const ref = state.lpRef === 'MB' ? 'MB' : 'HF';
+  const ref = state.lpRef === 'AM' ? 'AM' : 'HF';
   const refRow = primary.find((r) => r.code === ref);
   const refBar = `
     <div class="row" style="gap:6px;margin:8px 0 2px;align-items:center;flex-wrap:wrap">
       <span class="muted" style="font-size:12px">Copy 3P from:</span>
       <button type="button" class="qa-tbtn ${ref === 'HF' ? 'on' : ''}" data-lp-ref="HF">HF</button>
-      <button type="button" class="qa-tbtn ${ref === 'MB' ? 'on' : ''}" data-lp-ref="MB">MB</button>
+      <button type="button" class="qa-tbtn ${ref === 'AM' ? 'on' : ''}" data-lp-ref="AM">AM</button>
       <a class="btn" id="editor-lp-open-ref" href="${escapeAttr(refRow?.visitUrl || '#')}" target="_blank" rel="noopener">Open ${escapeHtml(ref)} reference ↗</a>
     </div>`;
   return `
     <div class="ed-section" style="border:1px solid #cdd9e8;border-radius:10px;background:rgba(255,255,255,0.5);padding:4px 12px 12px;margin-bottom:10px">
       <div class="ed-section-h">
-        <h3>LP · clone pages <span class="muted" style="font-weight:400;font-size:12px">(${escapeHtml(type)})</span></h3>
+        <h3>LP <span class="muted" style="font-weight:400;font-size:12px">(${escapeHtml(type)})</span></h3>
         <div class="row" style="gap:8px;align-items:center">
           <button type="button" class="btn" id="editor-lp-save">Save clone IDs</button>
           ${state.lpSaveMsg ? `<span class="muted" style="font-size:12px">${escapeHtml(state.lpSaveMsg)}</span>` : ''}
@@ -315,10 +351,34 @@ function editorLpPanel(c) {
         </div>
       </div>
       <p class="qa-help"><strong>Clone + open</strong> makes a fresh copy of the base template. <strong>Visit</strong> opens the page you already configured (searched by its slug) so you can copy its content into the 3P clones. Account <code>${escapeHtml(account)}</code> · ${escapeHtml(type)}.</p>
-      ${section('Primary (HF / MB' + (c.sourceId === 'lg_omg' ? ' / OHF' : '') + ')', primary, 'editor-lp-open-primary')}
+      ${section('Primary (HF / AM' + (c.sourceId === 'lg_omg' ? ' / OHF' : '') + ')', primary, 'editor-lp-open-primary')}
       ${refBar}
       ${section('3P vendor pages', threeP, 'editor-lp-open-3p')}
     </div>`;
+}
+
+function applyCaptionAssist(campaignId) {
+  const c = campaignId ? store.get(campaignId) : null;
+  const prevId = state.caption.campaignId;
+  state.editorAssist = 'caption';
+  state.assistTab = 'caption';
+  state.caption.source = 'campaign';
+  state.caption.campaignId = campaignId || null;
+  if (c) {
+    state.caption.projectId = c.sourceId;
+    const subj = (c.base?.subjects || []).find((s) => s.id === c.base?.defaultSubjectId)
+      || (c.base?.subjects || [])[0];
+    const primary = c.base?.primaryCta;
+    const link = (c.base?.links || []).find((l) => l.type === primary)
+      || (c.base?.links || []).find((l) => l.url);
+    const switched = prevId !== c.id;
+    if (switched || !state.caption.mustHaves) state.caption.mustHaves = subj?.text || '';
+    if (switched || !state.caption.cta) {
+      state.caption.cta = String(link?.text || 'Listen now').replace(/^▶\s*/, '');
+    }
+    if (switched || !state.caption.imageContext) state.caption.imageContext = c.graphic?.altText || '';
+  }
+  persistCaptionDraft();
 }
 
 /** Toggle an inline Claude tool inside the campaign editor, preloaded with the campaign. */
@@ -326,21 +386,54 @@ function openToolForCampaign(tool, campaignId) {
   const c = campaignId ? store.get(campaignId) : null;
   const which = tool === 'caption' ? 'caption' : 'pitch';
   state.editorAssist = state.editorAssist === which ? null : which; // toggle
+  state.assistTab = state.editorAssist;
   if (state.editorAssist === 'caption') {
-    state.caption.source = 'campaign';
-    state.caption.campaignId = campaignId || null;
-    persistCaptionDraft();
+    applyCaptionAssist(campaignId);
   } else if (state.editorAssist === 'pitch') {
+    const prevId = state.pitch.campaignId;
     state.pitch.source = 'campaign';
     state.pitch.campaignId = campaignId || null;
-    if (c) Object.assign(state.pitch, pitchFieldsFromCampaign(c));
+    if (c) {
+      state.pitch.projectId = c.sourceId;
+      Object.assign(state.pitch, pitchFieldsFromCampaign(c));
+      if (prevId !== c.id || /fallback=/i.test(state.pitch.blurb || '') || /xlink-/i.test(state.pitch.blurb || '')) {
+        state.pitch.blurb = '';
+      }
+    }
     persistPitchDraft();
   }
   renderApp();
 }
 
+/** Home Plan Graphics tile — AM campaign editor with Graphic Captions assist open. */
+function openEditorWithCaption(campaignId) {
+  const c = campaignId ? store.get(campaignId) : null;
+  if (!c || !isHouseCampaignRecord(c)) {
+    state.pickCampaignFor = 'gfx';
+    renderApp();
+    return;
+  }
+  state.pickCampaignFor = null;
+  applyCaptionAssist(campaignId);
+  openEditor(campaignId, 'home');
+}
+
 function persistCaptionDraft() {
-  store.meta.set('captionDraft', state.caption);
+  const { imageDataUrl, editingIndex, ...rest } = state.caption || {};
+  store.meta.set('captionDraft', rest);
+}
+
+function goToLpForCampaign(campaignId) {
+  const id = campaignId || state.activeCampaignId;
+  if (id && store.get(id)) {
+    state.activeCampaignId = id;
+    store.meta.set('activeCampaignId', id);
+  }
+  state.tab = 'lp';
+  state.editorAssist = null;
+  state.assistTab = null;
+  state.editorLp = false;
+  renderApp();
 }
 function persistCaptionNotes() {
   store.meta.set('captionNotes', state.captionNotes);
@@ -362,71 +455,22 @@ function setThreePCodes(codes) {
   store.meta.set('threePCodes', clean);
   return clean;
 }
-/** Body copy Claude reads for captions — from the paste or the picked campaign. */
-function captionBodyText() {
-  if (state.caption.source === 'campaign') {
-    const c = state.caption.campaignId ? store.get(state.caption.campaignId) : null;
-    return c ? extractBodyText(c.base?.bodyHtml || '') : '';
-  }
-  return extractBodyText(state.caption.inputHtml || '');
-}
-function syncCaptionFieldsFromDom() {
-  const map = {
-    'cap-input': 'inputHtml', 'cap-musthaves': 'mustHaves', 'cap-cta': 'cta',
-    'cap-image': 'imageContext', 'cap-feedback': 'feedback',
-  };
-  for (const [id, key] of Object.entries(map)) {
-    const el = document.getElementById(id);
-    if (el) state.caption[key] = el.value;
-  }
-  const mc = document.getElementById('cap-maxchars');
-  const ml = document.getElementById('cap-maxlines');
-  if (mc && Number(mc.value) > 0) state.caption.maxChars = Number(mc.value);
-  if (ml && Number(ml.value) > 0) state.caption.maxLines = Number(ml.value);
-}
-
 function persistPitchDraft() {
   store.meta.set('pitchDraft', state.pitch);
-}
-function persistPitchNotes() {
-  store.meta.set('pitchNotes', state.pitchNotes);
-}
-/** Seed sender/subject/preview from a stored campaign (body comes from bodyHtml). */
-function pitchFieldsFromCampaign(c) {
-  const subj = (c.base?.subjects || []).find((s) => s.id === c.base?.defaultSubjectId)
-    || (c.base?.subjects || [])[0];
-  const client = CLIENTS[c.sourceId];
-  return {
-    sender: c.base?.signatureOverride?.senderName || client?.senderName || '',
-    subject: subj?.text || '',
-    preview: c.base?.previewText || '',
-  };
-}
-/** The body copy Claude reads — from the pasted creative or the picked campaign. */
-function pitchBodyText() {
-  if (state.pitch.source === 'campaign') {
-    const c = state.pitch.campaignId ? store.get(state.pitch.campaignId) : null;
-    return c ? extractBodyText(c.base?.bodyHtml || '') : '';
-  }
-  return extractBodyText(state.pitch.inputHtml || '');
-}
-/** Read the pitch form's live DOM values back into state before an API call. */
-function syncPitchFieldsFromDom() {
-  const map = {
-    'pitch-sender': 'sender', 'pitch-subject': 'subject', 'pitch-preview': 'preview',
-    'pitch-greeting': 'greeting', 'pitch-signoff': 'signoff', 'pitch-feedback': 'feedback',
-    'pitch-input': 'inputHtml',
-  };
-  for (const [id, key] of Object.entries(map)) {
-    const el = document.getElementById(id);
-    if (el) state.pitch[key] = el.value;
-  }
 }
 
 if (pruneBatchState(state)) persistBatchState(state);
 
 function activeCampaign() {
   return state.activeCampaignId ? store.get(state.activeCampaignId) : null;
+}
+
+function restampCampaignBrand(c) {
+  const theme = CLIENTS[c?.sourceId];
+  if (!c?.base || !theme) return c;
+  c.base.bodyHtml = rethemeStampedButtons(c.base.bodyHtml, theme);
+  c.base.psHtml = rethemeStampedButtons(c.base.psHtml, theme);
+  return c;
 }
 
 /**
@@ -466,6 +510,10 @@ function commitEditorFields(c) {
   c.lpConfig = c.lpConfig || {};
   c.graphic = c.graphic || {};
 
+  const srcSel = document.getElementById('ed-source');
+  const sourceChanged = !!(srcSel?.value && srcSel.value !== c.sourceId);
+  if (sourceChanged) applySourceClient(c, srcSel.value);
+
   // Slug
   const slugInput = document.getElementById('ed-slug');
   if (slugInput) {
@@ -484,8 +532,9 @@ function commitEditorFields(c) {
   // Preview text
   const preview = document.getElementById('ed-preview-text');
   if (preview) c.base.previewText = preview.value;
-  // Signature override
-  {
+  // Signature override — skip after an artist swap so the previous name
+  // / signoff / sig image don't get written back as an override.
+  if (!sourceChanged) {
     const so = c.base.signatureOverride = c.base.signatureOverride || {};
     const signoff = document.getElementById('ed-signoff')?.value?.trim() ?? null;
     const sname   = document.getElementById('ed-sender-name')?.value?.trim() ?? null;
@@ -530,6 +579,7 @@ function commitEditorFields(c) {
   const edPs   = (typeof edPsEditor   !== 'undefined') ? edPsEditor.readValue()   : null;
   if (edBody != null && edBody !== '') c.base.bodyHtml = edBody;
   if (edPs   != null && edPs   !== '') c.base.psHtml   = edPs;
+  if (sourceChanged) restampCampaignBrand(c);
   commitSubjectPick(c);
   return c;
 }
@@ -545,7 +595,7 @@ function applyGraphicToBodyFromPanel() {
   const altText = document.getElementById('ed-graphic-alt')?.value.trim() || null;
 
   if (isPlaceholderGraphicUrl(ftpUrl)) {
-    alert('Paste your real FTP image URL first (not the gray placeholder).');
+    alert('Paste an image URL first, or click Use example image.');
     return;
   }
 
@@ -560,12 +610,10 @@ function applyGraphicToBodyFromPanel() {
   let body = (typeof edBodyEditor !== 'undefined' ? edBodyEditor.readValue() : null)
     || c.base.bodyHtml
     || '';
-  const amount = c.base?.defaultDonationAmount ?? 35;
-  const recurring = !!c.base?.defaultDonationRecurring;
   if (useRoadblock) {
-    body = ensureRoadblockInBody(body, { ftpUrl, altText: altText || 'Donation Page', amount, recurring });
+    body = ensureRoadblockInBody(body, { ftpUrl, altText: altText || 'Campaign graphic' });
   }
-  body = applyGraphicToBodyHtml(body, { ftpUrl, altText, amount, recurring });
+  body = applyGraphicToBodyHtml(body, { ftpUrl, altText });
   c.base.bodyHtml = body;
 
   saveCampaign(c);
@@ -600,7 +648,7 @@ function refreshEditorPreview() {
   if (!c || !frame) return;
 
   const previewOpts = { includeFullDocument: false };
-  if (state.variantKey === 'MB') previewOpts.destId = state.previewMbDestId;
+  if (state.variantKey === 'AM') previewOpts.destId = state.previewAmDestId;
   if (state.variantKey === '3P') previewOpts.threePCode = state.previewThreePCode;
 
   const draft = JSON.parse(JSON.stringify(c));
@@ -646,21 +694,19 @@ function saveCampaign(c) {
   store.meta.set('activeCampaignId', c.id);
 }
 
-// Bottom-nav-only chrome: the four primary destinations are Home / Campaigns /
-// Rentals / Clients. Everything else (Progress, Editor, Step 1-5, 3P Export)
-// lives INSIDE a campaign and is reached by tapping a recent row, a quick-action
-// tile on Home, or the step strip on Progress.
+// Bottom-nav chrome: Home / Campaigns / Sponsored / LP / Clients.
+// Everything else (Progress, Editor, Step 1-5, 3P Export) lives inside a
+// campaign and is reached by tapping a recent row, a quick-action tile on
+// Home, or the step strip on Progress.
 function appHtml() {
   const c = activeCampaign();
   return `
   <div class="app-wrap">
     <div class="signal-mark">SIGNAL</div>
     ${state.tab === 'home' ? homeView() : ''}
-    ${state.tab === 'batch' ? batchView(state) : ''}
     ${state.tab === 'campaigns' ? campaignsView() : ''}
     ${state.tab === 'clients' ? clientsView() : ''}
-    ${state.tab === 'rentals' ? rentalsView() : ''}
-    ${state.tab === 'tools' ? toolsView() : ''}
+    ${state.tab === 'rentals' ? rentalsView(state) : ''}
     ${state.tab === 'lp' ? lpView() : ''}
     ${state.tab === 'progress' ? progressView(c) : ''}
     ${state.tab === 'editor' ? editorView(c) : ''}
@@ -674,7 +720,7 @@ function appHtml() {
   ${(state.newSheetOpen || state.pickCampaignFor || isStepView(state.tab)) ? '' : bottomNav()}`;
 }
 
-// Step views have their own qa-bottom-bar — hide the global Home/Campaigns/Rentals/Clients nav
+// Step views have their own qa-bottom-bar — hide the global dock nav
 function isStepView(tab) {
   return ['step1', 'step2', 'step4', 'step5', 'editor', 'progress', 'step3p', 'done'].includes(tab);
 }
@@ -682,10 +728,8 @@ function isStepView(tab) {
 function bottomNav() {
   const items = [
     { key: 'home',      label: 'Home',      icon: '<path d="M12 3l9 8h-3v9h-5v-6h-2v6H6v-9H3z"/>' },
-    { key: 'batch',     label: 'Batch',     icon: '<rect x="3" y="4" width="7" height="7" rx="1"/><rect x="14" y="4" width="7" height="7" rx="1"/><rect x="3" y="15" width="7" height="7" rx="1"/><rect x="14" y="15" width="7" height="7" rx="1"/>' },
     { key: 'campaigns', label: 'Campaigns', icon: '<rect x="4" y="5" width="16" height="3"/><rect x="4" y="10" width="16" height="3"/><rect x="4" y="15" width="16" height="3"/>' },
-    { key: 'rentals',   label: 'Rentals',   icon: '<path d="M12 4a8 8 0 0 0-8 8h2.5a5.5 5.5 0 1 1 1.6 3.9l-1.6 1.6A8 8 0 1 0 12 4zM4 19l4-4H4z"/>' },
-    { key: 'tools',     label: 'Tools',     icon: '<path d="M14.7 6.3a4 4 0 0 0-5.4 5.4L4 17l3 3 5.3-5.3a4 4 0 0 0 5.4-5.4l-2.5 2.5-2.1-.6-.6-2.1z"/>' },
+    { key: 'rentals',   label: 'Sponsored', icon: '<path d="M12 4a8 8 0 0 0-8 8h2.5a5.5 5.5 0 1 1 1.6 3.9l-1.6 1.6A8 8 0 1 0 12 4zM4 19l4-4H4z"/>' },
     { key: 'lp',        label: 'LP',        icon: '<rect x="4" y="3" width="16" height="18" rx="2"/><line x1="8" y1="8" x2="16" y2="8" stroke-width="1.5"/><line x1="8" y1="12" x2="16" y2="12" stroke-width="1.5"/><line x1="8" y1="16" x2="13" y2="16" stroke-width="1.5"/>' },
     { key: 'clients',   label: 'Clients',   icon: '<circle cx="9" cy="9" r="3.5"/><circle cx="16" cy="11" r="2.5"/><path d="M3 19c0-3 3-5 6-5s6 2 6 5zm10 0c0-2 2-3.5 4-3.5s4 1.5 4 3.5z"/>' },
   ];
@@ -704,10 +748,13 @@ function greetingForHour(h) {
 // Map a client/broker source id to the .reg-chip color class
 function clientChipClass(sourceId) {
   const map = {
-    omg: 'c-omg', alf: 'c-alf', lg: 'c-lg', mfa: 'c-mfa',
-    ll: 'c-ll', lg_omg: 'c-lgomg', nclu: 'c-nclu',
+    mira: 'c-mira',
+    redline: 'c-redline',
+    glass: 'c-glass',
+    nightschool: 'c-nightschool',
+    lowvolt: 'c-lowvolt',
   };
-  return map[sourceId] || 'c-omg';
+  return map[sourceId] || 'c-mira';
 }
 
 // Display the client short name on a recent-row chip
@@ -723,8 +770,12 @@ function formatHomeDate(d) {
   return `${wd} · ${md}`;
 }
 
+function listHouseCampaigns() {
+  return isolateHouseCampaigns(store.list());
+}
+
 function homeView() {
-  const recents = store.list().slice(0, 5);
+  const recents = listHouseCampaigns().slice(0, 5);
   const now = new Date();
   const topRecent = recents[0]; // quick-action tiles act on this campaign
 
@@ -736,7 +787,6 @@ function homeView() {
     </section>`;
 
   const startBtn = `<button class="aero-btn" data-action="open-new-sheet">Start a new campaign ›</button>`;
-  const batchLink = `<button class="aero-btn secondary" data-tab="batch" style="margin-top:8px">Weekly drop? Batch import ›</button>`;
 
   const tiles = `
     <div class="h-tasks">
@@ -752,8 +802,8 @@ function homeView() {
       </button>
       <button class="h-pill" data-tile="gfx"${topRecent ? ` data-id="${topRecent.id}"` : ''}>
         <div class="orb gfx"></div>
-        <div class="verb">caption</div>
-        <div class="nm">Gfx</div>
+        <div class="verb">plan</div>
+        <div class="nm">Graphics</div>
       </button>
       <button class="h-pill" data-tile="push"${topRecent ? ` data-id="${topRecent.id}"` : ''}>
         <div class="orb push"></div>
@@ -768,7 +818,7 @@ function homeView() {
       ${recents.length === 0
         ? '<p class="muted" style="font-size:12px">No campaigns yet — tap “Start a new campaign” above.</p>'
         : recents.map((c, i) => `
-          <button class="h-recent-row ${i === 0 ? 'top' : ''} open-c" data-id="${c.id}">
+          <button class="h-recent-row ${i === 0 ? 'top' : ''} open-c" data-id="${c.id}" data-return-tab="home">
             <span class="reg-chip ${clientChipClass(c.sourceId)}">${escapeHtml(clientShortLabel(c.sourceId))}</span>
             <span class="h-recent-name">${escapeHtml(slugTitle(c.slug))}${c.meta?.sourceDocName ? `<span class="h-recent-src" style="display:block;font-size:10px;opacity:.6;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">📄 ${escapeHtml(c.meta.sourceDocName)}</span>` : ''}</span>
             <span class="h-recent-arr">›</span>
@@ -776,22 +826,29 @@ function homeView() {
         `).join('')}
     </section>`;
 
-  return `<div class="home-column">${greeting}${startBtn}${batchLink}${tiles}${recentsBlock}</div>${newCampaignSheet()}${pickCampaignSheet()}`;
+  return `<div class="home-column">${greeting}${startBtn}${tiles}${recentsBlock}</div>${newCampaignSheet()}${pickCampaignSheet()}`;
 }
 
 // Quick-action tile → which destination tab + human label
 const TILE_DESTINATIONS = {
   html: { tab: 'editor', label: 'edit HTML',     verb: 'Edit',     orb: 'html' },
   lp:   { tab: 'step4',  label: 'create LPs',    verb: 'Create LPs for', orb: 'lp' },
-  gfx:  { tab: 'step5',  label: 'caption / Gfx', verb: 'Caption',  orb: 'gfx' },
+  gfx:  { tab: 'editor', assist: 'caption', label: 'plan graphics', verb: 'Plan graphics for', orb: 'gfx' },
   push: { tab: 'step3p', label: 'send Push',     verb: 'Push',     orb: 'push' },
 };
+
+function selectedHouseCampaignId() {
+  const id = state.activeCampaignId;
+  if (!id) return null;
+  const c = store.get(id);
+  return c && isHouseCampaignRecord(c) ? id : null;
+}
 
 function pickCampaignSheet() {
   const tile = state.pickCampaignFor;
   if (!tile) return '';
   const dest = TILE_DESTINATIONS[tile];
-  const all = store.list();
+  const all = listHouseCampaigns();
   const list = all.length === 0
     ? '<p class="muted" style="text-align:center;padding:18px 0">No campaigns yet — start one from Home first.</p>'
     : all.map((c, i) => `
@@ -863,23 +920,23 @@ function newCampaignSheet() {
           <div class="sheet-loader-meta">
             ${slug ? `<div><span class="sheet-loader-k">slug</span> ${escapeHtml(slug)}</div>` : ''}
             ${fileName ? `<div><span class="sheet-loader-k">file</span> ${escapeHtml(fileName)}</div>` : ''}
-            <div><span class="sheet-loader-k">client</span> ${escapeHtml(clientShortLabel(state.newSheetClient || 'omg'))}</div>
+            <div><span class="sheet-loader-k">client</span> ${escapeHtml(clientShortLabel(state.newSheetClient || 'mira'))}</div>
           </div>
           <div class="sheet-loader-tip">Claude is extracting subjects, body, links, and LP fields. This usually takes 10–30s for a typical email doc.</div>
         </div>
       </div>`;
   }
 
-  const selected = state.newSheetClient || 'omg';
+  const selected = state.newSheetClient || 'mira';
   const fileName = state.newSheetFileName || '';
   return `
     <div class="sheet-overlay" data-sheet-overlay>
       <div class="sheet" onclick="event.stopPropagation()">
         <div class="sheet-title">Start a new campaign</div>
-        <div class="sheet-sub">pick client · enter slug · drop doc — everything else is editable in QA1</div>
+        <div class="sheet-sub">pick client · enter slug · drop doc — everything else is editable in the campaign editor</div>
 
         <div class="sheet-field">
-          <div class="sheet-field-lab">Client <span class="lab-aux">(UTM slug · can't be changed later)</span></div>
+          <div class="sheet-field-lab">Client <span class="lab-aux">(change later in the editor to swap branding)</span></div>
           <div class="client-chips">
             ${Object.values(CLIENTS).map((c) => {
               const cls = clientChipClass(c.id);
@@ -900,6 +957,7 @@ function newCampaignSheet() {
           <div class="browse">${fileName ? 'tap to choose a different file' : 'or tap to browse'}</div>
           <input type="file" id="sheet-docx" accept=".docx" />
         </label>
+        <button type="button" class="aero-btn secondary" id="sheet-sample-btn">Use sample doc</button>
 
         <button class="aero-btn" id="sheet-process-btn">Process document ›</button>
         <button class="sheet-cancel" data-action="close-sheet">Cancel</button>
@@ -907,36 +965,50 @@ function newCampaignSheet() {
     </div>`;
 }
 
+function campaignListOrder(a, b) {
+  const ac = a.createdAt || '';
+  const bc = b.createdAt || '';
+  if (ac !== bc) return ac.localeCompare(bc);
+  return String(a.id || '').localeCompare(String(b.id || ''));
+}
+
+function campaignMatchesFilter(c, filter) {
+  const amOn = isWrittenFor(c, 'AM');
+  const threeOn = isWrittenFor(c, '3P');
+  const done = !!c.completedAt;
+  if (filter === 'done') return done;
+  if (filter === 'threep') return amOn && !threeOn && !done;
+  if (filter === 'inflight') return !done;
+  return true;
+}
+
+function campaignWorkChipsHtml(c) {
+  if (c.completedAt) {
+    const tagged = WORK_LANES.filter((code) => isWrittenFor(c, code));
+    if (!tagged.length) return '<span class="badge ok">completed</span>';
+    return tagged.map((code) => `<span class="badge ok">${escapeHtml(code)}: approved</span>`).join(' ');
+  }
+  return WORK_LANES.map((code) => {
+    const on = isWrittenFor(c, code);
+    return `<button type="button" class="badge ${on ? 'ok' : ''}" data-track-id="${escapeAttr(c.id)}" data-track-code="${code}" title="${on ? 'Clear' : 'Mark as written for'} ${escapeAttr(code)}">${escapeHtml(code)}</button>`;
+  }).join(' ');
+}
+
 function campaignsView() {
-  const rows = store.list();
+  const rows = listHouseCampaigns().slice().sort(campaignListOrder);
   const selected = state.campaignSelectedIds;
-  const filtered = rows.filter((c) => {
-    if (state.campaignFilter === 'inflight') return !c.phaseState?.approvalReceivedAt;
-    if (state.campaignFilter === 'threep') return !!c.phaseState?.approvalReceivedAt && !c.threeP?.sentAt;
-    if (state.campaignFilter === 'done') return !!c.phaseState?.approvalReceivedAt && !!c.threeP?.sentAt;
-    return true;
-  });
+  const filtered = rows.filter((c) => campaignMatchesFilter(c, state.campaignFilter));
   const selCount = selected?.size || 0;
   return `<section class="panel"><h3>Campaigns</h3>
     <div class="row" style="margin-bottom:12px;flex-wrap:wrap;gap:8px;align-items:center">
       ${['all', 'inflight', 'threep', 'done'].map((f) => `<button class="tab ${state.campaignFilter === f ? 'on' : ''} campaign-filter" data-filter="${f}">${f === 'all' ? 'All' : f === 'inflight' ? 'In flight' : f === 'threep' ? '3P pending' : 'Done'}</button>`).join('')}
-      ${selCount ? `<button class="btn primary" id="campaigns-bulk-edit-btn">Bulk edit ${selCount} selected ›</button>` : ''}
+      ${selCount ? `<span class="muted" style="font-size:12px">${selCount} selected</span>` : ''}
       <label class="muted" style="font-size:12px;display:flex;align-items:center;gap:6px;margin-left:auto">
         <input type="checkbox" id="campaigns-select-all" ${selCount === filtered.length && filtered.length ? 'checked' : ''}> Select all on page
       </label>
     </div>
     ${filtered.length === 0 ? '<p class="muted">No campaigns in this filter.</p>' : filtered.map((c) => {
-      const lpCodes = (c.lpConfig?.listCodes || []).map((code) => {
-        const v = c.variants?.[code];
-        const cls = v?.approved ? 'ok' : v?.dirtyAt ? 'warn' : '';
-        return `<span class="badge ${cls}">${code}</span>`;
-      }).join(' ');
-      const threeP = c.threeP?.sentAt
-        ? '<span class="badge three">3P sent</span>'
-        : '<span class="badge">3P not sent</span>';
-      const status = c.phaseState?.approvalReceivedAt
-        ? '<span class="badge ok">approved</span>'
-        : '<span class="badge warn">in-flight</span>';
+      const chips = campaignWorkChipsHtml(c);
       const isChecked = selected?.has(c.id);
       return `
         <div class="list-item">
@@ -945,17 +1017,18 @@ function campaignsView() {
               <input type="checkbox" class="campaign-select-check" data-campaign-select="${escapeAttr(c.id)}" ${isChecked ? 'checked' : ''}>
               <div style="min-width:0">
                 <strong>${escapeHtml(c.slug)}</strong>
-                <span class="muted"> · ${escapeHtml(c.sourceId)}</span>
+                <span class="muted"> · ${escapeHtml(clientShortLabel(c.sourceId))}</span>
                 ${c.meta?.sourceDocName
                   ? `<div class="muted" style="font-size:11px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${escapeAttr(c.meta.sourceDocName)}">📄 ${escapeHtml(c.meta.sourceDocName)}</div>`
                   : ''}
               </div>
             </div>
             <button class="btn open-c" data-id="${c.id}">Open</button>
+            <button class="btn ${c.completedAt ? 'green' : ''}" data-campaign-complete="${escapeAttr(c.id)}" title="${c.completedAt ? 'Move out of Done' : 'Move to Done'}">${c.completedAt ? 'Completed' : 'Mark completed'}</button>
             <button class="btn campaign-delete" data-campaign-delete="${escapeAttr(c.id)}" title="Remove from local storage">Delete</button>
           </div>
-          <div class="row" style="margin-top:8px">
-            ${status} ${lpCodes} ${threeP}
+          <div class="row" style="margin-top:8px;gap:6px;flex-wrap:wrap">
+            ${chips}
           </div>
         </div>`;
     }).join('')}
@@ -963,912 +1036,426 @@ function campaignsView() {
 }
 
 function clientsView() {
-  // A focused registry-item detail takes over when one is open.
-  if (state.registryDetail) {
-    return `<section class="panel" style="background:transparent;border:0;padding:0;box-shadow:none">${registryDetailView()}</section>`;
-  }
-  // Default to registry; the legacy config/templates subtabs are still
-  // reachable but tucked under a smaller toggle bar at the bottom.
-  const sub = state.clientsSubtab || 'registry';
-  return `<section class="panel" style="background:transparent;border:0;padding:0;box-shadow:none">
-    ${sub === 'registry'  ? clientsRegistryView() : ''}
-    ${sub === 'config'    ? clientConfigView()   : ''}
-    ${sub === 'templates' ? lpTemplatesView()    : ''}
-
-    <div class="reg-subtabs">
-      <button class="reg-subtab ${sub === 'registry'  ? 'on' : ''} clients-subtab" data-st="registry">Registry</button>
-      <button class="reg-subtab ${sub === 'config'    ? 'on' : ''} clients-subtab" data-st="config">Client config</button>
-      <button class="reg-subtab ${sub === 'templates' ? 'on' : ''} clients-subtab" data-st="templates">LP templates</button>
-    </div>
-  </section>`;
+  return `<div class="qa-column ws-page">
+    <section class="panel clients-registry">${clientsRegistryView()}</section>
+  </div>`;
 }
 
 function clientsRegistryView() {
-  // Each row gets a colored "code pill" using the client's brandColor.
-  // Falls back to a neutral slate if brandColor isn't set.
   const houseClients = Object.values(CLIENTS);
   const prospectLists = Object.values(LISTS).filter((l) => l.kind === 'prospect');
+  const LIST_COLOR = { setlist: '#1f8fd8', bside: '#6b4e9b', backstage: '#c45a1a' };
+  const sel = state.registryDetail;
+  const field = (id, label, value, extra = '') =>
+    `<label class="qa-label">${label}<input id="${id}" class="qa-input" value="${escapeAttr(value || '')}" ${extra}></label>`;
+  const colorField = (id, label, value) => {
+    const hex = normalizeHexColor(value);
+    return `<label class="qa-label">${label}
+      <span class="reg-color-row">
+        <input id="${id}" class="qa-input qa-input-color" type="color" value="${escapeAttr(hex)}" aria-label="${escapeAttr(label)} swatch">
+        <input id="${id}-hex" class="qa-input mono" value="${escapeAttr(hex)}" maxlength="7" spellcheck="false" aria-label="${escapeAttr(label)} hex">
+      </span>
+    </label>`;
+  };
 
-  // Colors for the prospect pills (no brandColor on LISTS — pick visually-
-  // matched values that mirror the mockup: IC = tan/khaki, TLD = maroon).
-  const PROSPECT_COLOR = { ic: '#c39557', tld: '#7a1818' };
-
-  function pill(code, color, isWide = false) {
-    const safe = escapeHtml(code);
-    const bg = color || '#1a2030';
-    const widthRule = isWide ? 'min-width:74px' : 'min-width:54px';
-    return `<span class="reg-code-pill" style="background:${bg};${widthRule}">${safe}</span>`;
+  function pill(code, color, extra = '') {
+    return `<span class="reg-code-pill" style="background:${color || '#1a2030'}" ${extra}>${escapeHtml(code)}</span>`;
   }
 
   const houseRows = houseClients.map((c) => {
-    const code = (c.shortName || c.id).toUpperCase().replace('_', '-');
-    // Sender · Title — fall back gracefully when one is missing
-    let sub = '';
-    if (c.senderName && c.senderTitle) {
-      sub = `${c.senderName} · ${c.senderTitle.split(',')[0].trim()}`;
-    } else if (c.senderName) {
-      sub = c.senderName;
-    } else if (c.tagline) {
-      sub = c.tagline;
-    }
+    const on = sel?.type === 'client' && sel.id === c.id;
     return `
-      <button class="reg-row" data-client-id="${escapeAttr(c.id)}" type="button">
-        ${pill(code, c.brandColor, code.length > 4)}
-        <div class="reg-row-text">
-          <div class="reg-row-name">${escapeHtml(c.displayName)}</div>
-          ${sub ? `<div class="reg-row-sub">${escapeHtml(sub)}</div>` : ''}
-        </div>
+      <button class="reg-row ${on ? 'on' : ''}" data-client-id="${escapeAttr(c.id)}" type="button">
+        ${pill((c.shortName || c.id).toUpperCase(), c.brandColor)}
+        <span class="reg-row-name">${escapeHtml(c.displayName)}</span>
       </button>`;
   }).join('');
 
   const prospectRows = prospectLists.map((l) => {
-    const code = (l.shortCode || l.id).toUpperCase();
-    const color = PROSPECT_COLOR[l.id] || '#7a1818';
+    const on = sel?.type === 'list' && sel.id === l.id;
     return `
-      <button class="reg-row" data-list-id="${escapeAttr(l.id)}" type="button">
-        ${pill(code, color)}
-        <div class="reg-row-text">
-          <div class="reg-row-name">${escapeHtml(l.displayName)}</div>
-          <div class="reg-row-sub">MB prospect list</div>
-        </div>
+      <button class="reg-row ${on ? 'on' : ''}" data-list-id="${escapeAttr(l.id)}" type="button">
+        ${pill((l.shortCode || l.id).toUpperCase(), LIST_COLOR[l.id] || '#135ea5')}
+        <span class="reg-row-name">${escapeHtml(l.displayName)}</span>
       </button>`;
   }).join('');
 
-  return `
-    <div class="reg-wrap">
-      <h2 class="reg-title">Registry</h2>
-
-      <div class="reg-section-header">
-        <span class="reg-section-label">House lists</span>
-        <span class="reg-section-count">${houseClients.length}</span>
-      </div>
-      <div class="reg-list">${houseRows}</div>
-
-      <div class="reg-section-header">
-        <span class="reg-section-label">Prospect lists</span>
-        <span class="reg-section-tag">Media Bridge</span>
-        <span class="reg-section-count">${prospectLists.length}</span>
-      </div>
-      <div class="reg-list">${prospectRows}</div>
-
-      <div class="reg-section-header">
-        <span class="reg-section-label">3P vendor codes</span>
-        <span class="reg-section-tag">3P export</span>
-        <span class="reg-section-count">${activeThreePCodes().length}</span>
-      </div>
-      <div class="reg-list">
-        ${activeThreePCodes().map((code, i) => `
-          <div class="reg-row" style="cursor:default">
-            ${pill(escapeHtml(code), '#1a2030', code.length > 4)}
-            <div class="reg-row-text"><div class="reg-row-name">${escapeHtml(code)}</div>
-              <div class="reg-row-sub">vendor code · path <code>-mb-${escapeHtml(code.toLowerCase())}</code></div></div>
-            <button class="qa-tbtn" data-vc-edit="${i}" title="Rename">✎</button>
-            <button class="qa-tbtn" data-vc-del="${i}" title="Delete">✕</button>
-          </div>`).join('')}
-      </div>
-      <div class="row" style="gap:8px;padding:8px 2px;flex-wrap:wrap;align-items:center">
-        <input id="vc-add-input" class="qa-input" placeholder="New code (e.g. BWL)" style="max-width:200px;text-transform:uppercase">
-        <button class="btn" id="vc-add-btn" type="button">+ Add code</button>
-        <button class="qa-tbtn" id="vc-reset-btn" type="button" title="Reset to the built-in defaults">Reset to defaults</button>
-      </div>
-
-      <button class="reg-onboard-btn" id="reg-onboard-btn" type="button">
-        + Onboard new client
-      </button>
-    </div>
-  `;
-}
-
-// Focused, accurate detail for one registry item (client or prospect list) —
-// replaces the old generic read-only dump that every row used to land on.
-function registryDetailView() {
-  const d = state.registryDetail;
-  if (!d) return '';
-  const back = '<button type="button" class="ed-back-link" id="reg-detail-back">‹ Registry</button>';
-  const row = (k, v) => v == null || v === '' ? '' :
-    `<div class="qa-field"><div class="qa-flab"><span class="lab">${escapeHtml(k)}</span></div><div class="mono" style="font-size:12px;word-break:break-all">${escapeHtml(String(v))}</div></div>`;
-
-  if (d.type === 'client') {
-    const c = CLIENTS[d.id];
-    if (!c) return `${back}<p class="muted">Unknown client "${escapeHtml(d.id)}".</p>`;
+  const codes = activeThreePCodes();
+  const CODE_COLOR = '#1a2030';
+  const codeRows = codes.map((code) => {
+    const on = sel?.type === 'code' && sel.id === code;
     return `
-      <div class="reg-wrap">
-        ${back}
-        <h2 class="reg-title">${escapeHtml(c.displayName)}</h2>
-        <p class="muted" style="margin-top:-6px">House client · <code>${escapeHtml(c.id)}</code></p>
-        ${row('Short name', c.shortName)}
-        ${row('Sender', c.senderName)}
-        ${row('Sender title', c.senderTitle || c.signatureLine1)}
-        ${row('Signoff', c.signoffGreeting)}
-        ${row('House list id', c.houseListId)}
-        ${row('Cross-house list id', c.crossHouseListId)}
-        ${row('Default donation', c.defaultDonationAmount)}
-        ${row('Logo', c.logoPath)}
-        ${row('Metallic footer', c.metallicFooterImg)}
-        <p class="qa-help">Client records live in <code>src/hub/clients.js</code>. Editing here (persisted overrides) can plug in next — say the word.</p>
+      <button class="reg-row ${on ? 'on' : ''}" data-code="${escapeAttr(code)}" type="button">
+        ${pill(code, CODE_COLOR)}
+        <span class="reg-row-name">${escapeHtml(code)}</span>
+      </button>`;
+  }).join('');
+
+  let editor = `
+    <div class="ws-empty" style="padding:28px 16px">
+      <strong>Edit branding</strong>
+      <p>Pick an artist, prospect list, or 3P code. Changes save as you type.</p>
+    </div>`;
+
+  if (state.regOnboard) {
+    editor = `
+      <h3>Onboard artist</h3>
+      ${field('reg-new-name', 'Name', '', 'placeholder="Harbor Kids"')}
+      ${field('reg-new-short', 'Short code', '', 'placeholder="HK" maxlength="8"')}
+      ${colorField('reg-new-color', 'Brand color', '#2a8fdc')}
+      ${field('reg-new-addr1', 'Address line 1', '', 'placeholder="PO Box 2046"')}
+      ${field('reg-new-addr2', 'Address line 2', '', 'placeholder="Suite 100"')}
+      ${field('reg-new-city', 'City', '', 'placeholder="Austin, TX"')}
+      <div class="row" style="gap:8px;margin-top:10px;flex-wrap:wrap">
+        <button type="button" class="btn primary" id="reg-onboard-save">Add artist</button>
+        <button type="button" class="btn" id="reg-onboard-cancel">Cancel</button>
       </div>`;
+  } else if (state.regAddCode) {
+    editor = `
+      <h3>Add 3P code</h3>
+      ${field('vc-add-input', 'Code', '', 'placeholder="CODE" maxlength="8" style="text-transform:uppercase"')}
+      <div class="row" style="gap:8px;margin-top:10px;flex-wrap:wrap">
+        <button type="button" class="btn primary" id="vc-add-btn">Add code</button>
+        <button type="button" class="qa-tbtn" id="vc-reset-btn">Reset defaults</button>
+        <button type="button" class="btn" id="reg-code-cancel">Cancel</button>
+      </div>`;
+  } else if (sel?.type === 'client' && CLIENTS[sel.id]) {
+    const c = CLIENTS[sel.id];
+    editor = `
+      <div class="reg-edit-head">${pill((c.shortName || c.id).toUpperCase(), c.brandColor)}
+        <div><strong>${escapeHtml(c.displayName)}</strong><div class="muted">${escapeHtml(c.id)}</div></div>
+      </div>
+      ${clientRegistryPreview(c, pill)}
+      <div class="reg-edit-grid">
+        ${field('reg-display', 'Client name', c.displayName)}
+        ${field('reg-short', 'Abbreviation', c.shortName)}
+        ${field('reg-url', 'Client URL', c.url || defaultClientUrl(c.id, c.domain))}
+        ${field('reg-sender', 'Sender', c.senderName)}
+        ${field('reg-signoff', 'Sign-off', c.signoffGreeting)}
+        ${field('reg-addr1', 'Address line 1', c.addressLine1 || '')}
+        ${field('reg-addr2', 'Address line 2', c.addressLine2 || '')}
+        ${field('reg-city', 'City', c.city || String(c.footerAddress || '').replace(/<br>/g, ', ').replace(/<[^>]+>/g, ''))}
+        ${colorField('reg-color', 'Brand color', c.brandColor || '#6b4e9b')}
+      </div>
+      <p class="qa-help">Used across campaigns, LP hero, and buttons. Saved locally.</p>`;
+  } else if (sel?.type === 'list' && LISTS[sel.id]) {
+    const l = LISTS[sel.id];
+    editor = `
+      <div class="reg-edit-head">${pill((l.shortCode || l.id).toUpperCase(), LIST_COLOR[l.id] || '#135ea5')}
+        <div><strong>${escapeHtml(l.displayName)}</strong><div class="muted">${escapeHtml(l.kind)} · ${escapeHtml(l.id)}</div></div>
+      </div>
+      ${listRegistryPreview(l, LIST_COLOR[l.id] || '#135ea5', pill)}
+      <div class="reg-edit-grid">
+        ${field('reg-list-name', 'Display name', l.displayName)}
+        ${field('reg-list-code', 'Short code', l.shortCode)}
+        ${field('reg-list-footer', 'Footer line', l.addressFooter || '')}
+      </div>
+      <p class="qa-help">Wordmark and footer copy used when stamping sponsored HTML.</p>`;
+  } else if (sel?.type === 'code' && codes.includes(sel.id)) {
+    const code = sel.id;
+    editor = `
+      <div class="reg-edit-head">${pill(code, CODE_COLOR)}
+        <div><strong>${escapeHtml(code)}</strong><div class="muted">3P vendor code</div></div>
+      </div>
+      ${codeRegistryPreview(code, pill, CODE_COLOR)}
+      <div class="reg-edit-grid">
+        ${field('reg-code', 'Code', code, 'maxlength="8" style="text-transform:uppercase"')}
+      </div>
+      <p class="qa-help">Export filename suffix. Saved on blur.</p>
+      <button type="button" class="btn" id="reg-code-del">Remove code</button>`;
   }
-  const l = LISTS[d.id];
-  if (!l) return `${back}<p class="muted">Unknown list "${escapeHtml(d.id)}".</p>`;
+
   return `
     <div class="reg-wrap">
-      ${back}
-      <h2 class="reg-title">${escapeHtml(l.displayName)}</h2>
-      <p class="muted" style="margin-top:-6px">${escapeHtml(l.kind || 'list')} list · <code>${escapeHtml(l.id)}</code></p>
-      ${row('Short code', l.shortCode)}
-      ${row('Kind', l.kind)}
-      ${row('Sendy list id', l.sendyListId)}
-      ${row('Sponsor bar template', l.sponsorBarTemplate)}
-      <p class="qa-help">List records live in <code>src/hub/lists.js</code>.</p>
+      <div class="reg-split">
+        <div class="reg-index">
+          <h2 class="reg-title">Registry</h2>
+          <div class="reg-section-header">
+            <span class="reg-section-label">Artists</span>
+            <span class="reg-section-count">${houseClients.length}</span>
+          </div>
+          <div class="reg-list">${houseRows}
+            <button class="reg-row reg-row-add ${state.regOnboard ? 'on' : ''}" id="reg-onboard-btn" type="button">
+              <span class="reg-code-pill" style="background:#2c8d10">+</span>
+              <span class="reg-row-name">Artist</span>
+            </button>
+          </div>
+          <div class="reg-section-header">
+            <span class="reg-section-label">Prospect Lists</span>
+            <span class="reg-section-count">${prospectLists.length}</span>
+          </div>
+          <div class="reg-list">${prospectRows}</div>
+          <div class="reg-section-header">
+            <span class="reg-section-label">3P codes</span>
+            <span class="reg-section-count">${codes.length}</span>
+          </div>
+          <div class="reg-list">${codeRows}
+            <button class="reg-row reg-row-add ${state.regAddCode ? 'on' : ''}" id="reg-add-code-btn" type="button">
+              <span class="reg-code-pill" style="background:#1a2030">+</span>
+              <span class="reg-row-name">Code</span>
+            </button>
+          </div>
+        </div>
+        <aside class="reg-editor ws-stage">${editor}</aside>
+      </div>
     </div>`;
 }
 
-function clientConfigView() {
+function clientRegistryPreview(c, pill) {
+  const color = normalizeHexColor(c.brandColor);
+  const short = (c.shortName || c.id || '').toUpperCase();
+  const name = c.displayName || '';
+  const url = c.url || defaultClientUrl(c.id, c.domain);
   return `
-    <p class="muted">Read-only config surface for client defaults and list mappings.</p>
-    ${Object.values(CLIENTS).map((c) => `
-      <div class="list-item">
-        <strong>${escapeHtml(c.displayName)}</strong>
-        <div class="muted">Sender: ${escapeHtml(c.senderName || 'n/a')}</div>
-        <div class="muted">House list: ${escapeHtml(c.houseListId || 'n/a')}</div>
-        <div class="muted">Cross-house list: ${escapeHtml(c.crossHouseListId || 'n/a')}</div>
-      </div>`).join('')}
-  `;
-}
-
-function lpTemplatesView() {
-  const items = Object.entries(CLIENTS).map(([id, c]) => `
-    <div class="list-item">
-      <strong>${escapeHtml(c.displayName)}</strong>
-      <div class="muted">Template key: ${id}</div>
-      <div class="muted">Status: seed template (editable server persistence pending)</div>
-    </div>`).join('');
-  return `<p class="muted">LP template editor scaffold. Persisted JSON wiring can plug in here next.</p>${items}`;
-}
-
-/**
- * Inline preview pane shown beneath an expanded rental row. Renders one iframe
- * per active list (IC and/or TLD) using `srcdoc` so the wrapped HTML is
- * rendered exactly as it will arrive in the recipient's inbox.
- */
-function rentalPreviewPane(rental, lists) {
-  if (!rental || !Array.isArray(lists) || lists.length === 0) return '';
-  const wraps = lists.map((listKey) => {
-    let wrapped = '';
-    try { wrapped = wrapSponsoredRentalForList(rental, listKey); }
-    catch (err) { wrapped = `<p style="color:#b00;font-family:monospace">wrap error: ${escapeHtml(err.message)}</p>`; }
-    return `
-      <div class="qa-field" style="margin-top:8px">
-        <div class="qa-flab">
-          <span class="lab">${listKey.toUpperCase()} preview</span>
-          <span class="muted" style="font-size:11px">Subject: ${escapeHtml(subjectForRentalList(rental, listKey))} · ${(wrapped.length || 0).toLocaleString()} chars</span>
+    <div id="reg-preview" class="reg-preview" data-kind="client" aria-live="polite">
+      <div class="reg-preview-row">
+        ${pill(short, color)}
+        <span class="reg-preview-name" data-rp="name">${escapeHtml(name)}</span>
+      </div>
+      <div class="reg-preview-from">From <strong data-rp="sender">${escapeHtml(c.senderName || '')}</strong></div>
+      <div class="reg-preview-signoff" data-rp="signoff">${escapeHtml(c.signoffGreeting || '')}</div>
+      <span class="reg-preview-cta" data-rp="cta" style="background:${escapeAttr(color)}">Listen now</span>
+      <a class="reg-preview-url" data-rp="url" href="${escapeAttr(url)}">${escapeHtml(url)}</a>
+      <div class="reg-preview-foot">
+        <div class="reg-preview-copy">&copy; 2026 <span data-rp="org-copy">${escapeHtml(name)}</span> · Aftertone Media</div>
+        <div class="reg-preview-addr">
+          <div data-rp="org">${escapeHtml(name)}</div>
+          <div data-rp="addr1"${c.addressLine1 ? '' : ' hidden'}>${escapeHtml(c.addressLine1 || '')}</div>
+          <div data-rp="addr2"${c.addressLine2 ? '' : ' hidden'}>${escapeHtml(c.addressLine2 || '')}</div>
+          <div data-rp="city">${escapeHtml(c.city || '')}</div>
         </div>
-        <iframe sandbox srcdoc="${escapeAttr(wrapped)}"
-          style="width:100%;height:480px;border:1px solid #d8e2ee;border-radius:8px;background:#fff"></iframe>
-      </div>`;
-  }).join('');
-  return `<div class="ed-section" style="border-top:1px dashed #cfd8e3;margin-top:10px;padding-top:8px">
-    <div class="ed-section-h"><h3 style="font-size:13px">Wrapped preview</h3>
-      <span class="muted" style="font-size:11px">exactly what Sendy will send</span></div>
-    ${wraps}
-  </div>`;
+        <div class="reg-preview-notice">You're receiving this because you subscribed to <span data-rp="org-notice">${escapeHtml(name)}</span> updates from Aftertone Media.</div>
+        <div class="reg-preview-links">
+          <span>View in browser</span>
+          <strong>Unsubscribe</strong>
+        </div>
+      </div>
+    </div>`;
 }
 
-/**
- * Tools tab — simple scripts for when the main app flow fails or you just
- * want to do a one-off transform. Today: MB → 3P converter.
- */
-/**
- * LP view — embeds the standalone Anedot LP Creator app (./lp) via iframe.
- *
- * Deliberately isolated: the LP app runs as its own Node process on port
- * 3847 with its own state, queue, and templates.json. SIGNAL just renders
- * the UI here. No shared store, no campaign linking — this is the "imported
- * tool" surface while we figure out where deeper integration belongs.
- *
- * If the LP server isn't running, the iframe shows the browser's default
- * connection-refused message and we overlay a friendly hint.
- */
+function listRegistryPreview(l, color, pill) {
+  const code = (l.shortCode || l.id || '').toUpperCase();
+  return `
+    <div id="reg-preview" class="reg-preview" data-kind="list" aria-live="polite">
+      <div class="reg-preview-row">
+        ${pill(code, color)}
+        <span class="reg-preview-name" data-rp="name">${escapeHtml(l.displayName || '')}</span>
+      </div>
+      <div class="reg-preview-foot" data-rp="footer">${escapeHtml(l.addressFooter || '')}</div>
+    </div>`;
+}
+
+function codeRegistryPreview(code, pill, color) {
+  return `
+    <div id="reg-preview" class="reg-preview" data-kind="code" aria-live="polite">
+      <div class="reg-preview-row">
+        ${pill(code, color)}
+        <span class="reg-preview-path" data-rp="path">-am-${escapeHtml(String(code).toLowerCase())}</span>
+      </div>
+    </div>`;
+}
+
+function refreshRegistryPreview() {
+  const root = document.getElementById('reg-preview');
+  if (!root) return;
+  const setText = (key, text) => {
+    const n = root.querySelector(`[data-rp="${key}"]`);
+    if (n) n.textContent = text;
+  };
+  const kind = root.dataset.kind;
+  if (kind === 'client') {
+    const name = document.getElementById('reg-display')?.value || '';
+    const short = (document.getElementById('reg-short')?.value || '').toUpperCase();
+    const sender = document.getElementById('reg-sender')?.value || '';
+    const signoff = document.getElementById('reg-signoff')?.value || '';
+    const city = document.getElementById('reg-city')?.value || '';
+    const addr1 = document.getElementById('reg-addr1')?.value || '';
+    const addr2 = document.getElementById('reg-addr2')?.value || '';
+    const color = normalizeHexColor(
+      document.getElementById('reg-color')?.value || document.getElementById('reg-color-hex')?.value,
+    );
+    const url = document.getElementById('reg-url')?.value || '';
+    const pill = root.querySelector('.reg-code-pill');
+    if (pill) {
+      pill.textContent = short;
+      pill.style.background = color;
+    }
+    setText('name', name);
+    setText('sender', sender);
+    setText('signoff', signoff);
+    setText('org', name);
+    setText('org-copy', name);
+    setText('org-notice', name);
+    setText('addr1', addr1);
+    setText('addr2', addr2);
+    const addr1El = root.querySelector('[data-rp="addr1"]');
+    if (addr1El) addr1El.hidden = !addr1;
+    const addr2El = root.querySelector('[data-rp="addr2"]');
+    if (addr2El) addr2El.hidden = !addr2;
+    setText('city', city);
+    setText('url', url);
+    const urlEl = root.querySelector('[data-rp="url"]');
+    if (urlEl && urlEl.tagName === 'A') urlEl.setAttribute('href', url || '#');
+    const cta = root.querySelector('[data-rp="cta"]');
+    if (cta) cta.style.background = color;
+  } else if (kind === 'list') {
+    const name = document.getElementById('reg-list-name')?.value || '';
+    const code = (document.getElementById('reg-list-code')?.value || '').toUpperCase();
+    const footer = document.getElementById('reg-list-footer')?.value || '';
+    setText('name', name);
+    const pill = root.querySelector('.reg-code-pill');
+    if (pill) pill.textContent = code;
+    setText('footer', footer);
+  } else if (kind === 'code') {
+    const code = (document.getElementById('reg-code')?.value || '').toUpperCase();
+    const pill = root.querySelector('.reg-code-pill');
+    if (pill) pill.textContent = code;
+    setText('path', `-am-${code.toLowerCase()}`);
+  }
+}
+
+function persistClientPatch(id, patch) {
+  const rec = CLIENTS[id];
+  if (!rec) return;
+  if (patch.brandColor) patch.brandColor = normalizeHexColor(patch.brandColor, rec.brandColor || '#6b4e9b');
+  if (patch.url != null) {
+    const next = String(patch.url).trim();
+    patch.url = next || defaultClientUrl(rec.id, rec.domain);
+  }
+  Object.assign(rec, patch);
+  if (patch.displayName) rec.signatureLine1 = patch.displayName;
+  if (patch.brandColor) {
+    rec.buttonColor = patch.brandColor;
+    rec.linkColor = patch.brandColor;
+    rec.logoPath = `https://placehold.co/400x120/${String(patch.brandColor).replace('#', '')}/ffffff.png?text=${encodeURIComponent(rec.shortName || rec.id)}`;
+  }
+  rebuildHouseFooterHtml(rec);
+  const extra = [...(store.meta.get('extraClients') || [])];
+  const ei = extra.findIndex((r) => r.id === id);
+  if (ei >= 0) extra[ei] = rec;
+  if (ei >= 0) store.meta.set('extraClients', extra);
+  const ov = { ...(store.meta.get('clientOverrides') || {}) };
+  ov[id] = { ...(ov[id] || {}), ...patch };
+  store.meta.set('clientOverrides', ov);
+}
+
+function persistListPatch(id, patch) {
+  const rec = LISTS[id];
+  if (!rec) return;
+  Object.assign(rec, patch);
+  const ov = { ...(store.meta.get('listOverrides') || {}) };
+  ov[id] = { ...(ov[id] || {}), ...patch };
+  store.meta.set('listOverrides', ov);
+}
+
+function commitLpFields(c) {
+  if (!c) return c;
+  applyLpDraftToCampaign(c, {
+    headline: document.getElementById('lp-headline')?.value || '',
+    subhead: document.getElementById('lp-subhead')?.value || '',
+    supportingCopy: document.getElementById('lp-copy')?.value || '',
+    ctaLabel: document.getElementById('lp-cta-label')?.value || '',
+    ctaUrl: document.getElementById('lp-cta-url')?.value || '',
+  });
+  return c;
+}
+
+function refreshLpPreview(c, { snapTop = false } = {}) {
+  const iframe = document.getElementById('lp-preview');
+  if (!iframe || !c) return;
+  let y = 0;
+  if (!snapTop) {
+    try { y = iframe.contentWindow?.scrollY || Number(iframe.dataset.lpScroll || 0); }
+    catch { y = Number(iframe.dataset.lpScroll || 0); }
+  }
+  iframe.dataset.lpScroll = String(y);
+  iframe.onload = () => {
+    try {
+      const win = iframe.contentWindow;
+      if (!win) return;
+      win.scrollTo(0, snapTop ? 0 : y);
+      win.addEventListener('scroll', () => {
+        iframe.dataset.lpScroll = String(win.scrollY || 0);
+      }, { passive: true });
+    } catch { /* unique origin */ }
+  };
+  iframe.srcdoc = renderLandingPageHtml(lpDraftFromCampaign(c), { preview: true });
+}
+
 function lpView() {
-  const LP_URL = 'http://localhost:3847';
+  const rows = listHouseCampaigns();
+  const c = activeCampaign() || rows[0] || null;
+  if (c && state.activeCampaignId !== c.id) state.activeCampaignId = c.id;
+  if (!c) {
+    return `
+    <div class="qa-column" style="max-width:1180px;gap:10px">
+      <section class="panel qa-panel">
+        <div class="qa-panel-head">
+          <h2>LP · Landing page</h2>
+          <span class="qa-step-chip">from campaign extract</span>
+        </div>
+        <p class="qa-help">No campaigns yet. Start one from Home so this tab can reuse the extracted headline, copy, and links.</p>
+      </section>
+    </div>`;
+  }
+  hydrateSampleLp(c);
+  quickSave(c);
+  const draft = lpDraftFromCampaign(c);
+  const preview = renderLandingPageHtml(draft, { preview: true });
+  const options = rows.map((row) =>
+    `<option value="${escapeAttr(row.id)}" ${row.id === c.id ? 'selected' : ''}>${escapeHtml(clientShortLabel(row.sourceId))} · ${escapeHtml(row.slug)}</option>`
+  ).join('');
   return `
     <div class="qa-column" style="max-width:1180px;gap:10px">
-      <section class="panel qa-panel" style="padding:0">
-        <div class="qa-panel-head" style="padding:14px 18px;border-bottom:1px solid rgba(255,255,255,0.6)">
-          <h2 style="margin:0">LP · Anedot Landing Page Creator</h2>
-          <span class="qa-step-chip">isolated · runs on :3847</span>
-        </div>
-        <div id="lp-iframe-wrap" style="position:relative;background:#1a1a1a;min-height:760px">
-          <iframe id="lp-iframe" src="${LP_URL}"
-                  style="width:100%;height:80vh;min-height:760px;border:0;background:#1a1a1a;display:block"
-                  title="Anedot LP Creator"></iframe>
-          <div id="lp-iframe-fallback" style="display:none;position:absolute;inset:0;background:rgba(20,20,30,0.85);color:#fff;align-items:center;justify-content:center;padding:32px;text-align:center;font-family:Helvetica,Arial,sans-serif">
-            <div>
-              <div style="font-size:24px;font-weight:700;margin-bottom:10px">LP creator isn't running</div>
-              <p style="font-size:14px;line-height:1.6;max-width:520px;margin:0 auto 12px">
-                The LP creator lives at <code>./lp/</code> and listens on port 3847.
-                The combined launcher (<code>npm start</code>) brings both servers up;
-                if you only started SIGNAL itself, you need to also start LP.
-              </p>
-              <pre style="display:inline-block;background:#000;color:#9ef;padding:10px 14px;border-radius:6px;font-size:12px;margin-top:6px">cd lp &amp;&amp; npm start</pre>
-            </div>
-          </div>
-        </div>
-        <div class="qa-help" style="padding:10px 18px;font-size:12px;color:rgba(10,39,70,0.6)">
-          Wiring note: LP runs entirely on its own. Nothing here touches SIGNAL's
-          campaigns, store, or editor state. Deeper integration (campaigns → LP
-          queue) is on hold until both surfaces are stable.
-        </div>
-      </section>
-    </div>
-  `;
-}
-
-function converterView() {
-  const results = state.threePResults;
-  const input = state.threePInput || '';
-  const inputBytes = input.length;
-  const expanded = state.threePExpandedCode;
-  const codes3p = activeThreePCodes();
-
-  const resultRows = !results
-    ? '<p class="qa-help" style="text-align:center;padding:14px 0">Paste a complete prospect-list HTML email above and click Convert. You\'ll get one 3P version per vendor code.</p>'
-    : codes3p.map((code) => {
-        const r = results[code];
-        if (!r) return '';
-        const rep = r.report || {};
-        const isOpen = expanded === code;
-        const flagBits = [];
-        if (rep.strippedUnsubHeader)    flagBits.push('unsub ✓');
-        if (rep.strippedSponsorBar)     flagBits.push('sponsor ✓');
-        if (rep.strippedProspectFooter) flagBits.push('footer ✓');
-        flagBits.push(`${rep.rewrittenUrlCount || 0} URLs`);
-        return `
-          <div class="list-item" style="margin-bottom:6px">
-            <div class="row" style="justify-content:space-between;align-items:center;flex-wrap:wrap;gap:6px">
-              <div>
-                <strong>${code}</strong>
-                <span class="muted" style="font-size:11px"> · ${(r.html?.length || 0).toLocaleString()} bytes</span>
-                <span class="muted" style="font-size:11px"> · ${flagBits.join(' · ')}</span>
-              </div>
-              <div class="row" style="gap:6px;flex-wrap:wrap">
-                <button class="qa-tbtn" data-tp-toggle="${code}">${isOpen ? 'Hide' : 'Preview'}</button>
-                <button class="qa-tbtn" data-tp-download="${code}">Download .html</button>
-              </div>
-            </div>
-            ${isOpen ? `
-              <iframe sandbox srcdoc="${escapeAttr(r.html || '')}"
-                style="width:100%;height:520px;margin-top:8px;border:1px solid #d8e2ee;border-radius:8px;background:#fff"></iframe>` : ''}
-          </div>`;
-      }).join('');
-
-  // Aggregate stats line — shown only when results are present
-  let statsLine = '';
-  let linkSummary = '';
-  if (results) {
-    const codes = activeThreePCodes();
-    const totalUrls = codes.reduce((n, c) => n + (results[c]?.report?.rewrittenUrlCount || 0), 0);
-    const totalFlattened = codes.reduce((n, c) => n + (results[c]?.report?.flattenedMergeTagCount || 0), 0);
-    const clientName = results[codes[0]]?.report?.clientDisplayName || '';
-    const flatLine = totalFlattened > 0 ? ` · ${totalFlattened / codes.length} merge tag${(totalFlattened / codes.length) === 1 ? '' : 's'} flattened` : '';
-    statsLine = `<p class="qa-help">${codes.length} variants generated${clientName ? ` for <strong>${escapeHtml(clientName)}</strong>` : ''} · ${totalUrls / codes.length} URL${(totalUrls / codes.length) === 1 ? '' : 's'} rewritten per code${flatLine}</p>`;
-
-    // Link summary — every unique href in the INPUT, classified. For donate
-    // URLs we synthesize a TEMPLATE rewrite (with `{code}` left as a literal
-    // placeholder) that visually communicates: this same transform applies
-    // to all 11 codes. We do this by rewriting against an internal sentinel
-    // (`__CODE__`) and swapping that for `{code}` for display.
-    const inputLinks = extractUniqueHrefs(state.threePInput || '');
-    const SENTINEL = '__CODE__';
-    function donateTemplate(href) {
-      const av = rewriteDonationUrlForCode(href, SENTINEL);
-      // Decode `&amp;` for display + replace sentinel with the literal {code}
-      return av.replace(/&amp;/g, '&').replace(/__code__/g, '{code}');
-    }
-    const typeLabel = {
-      donate:      { label: 'donate',      color: '#0a7', note: 'rewritten in all 11 codes' },
-      placeholder: { label: 'placeholder', color: '#5a5', note: 'kept as-is' },
-      external:    { label: 'external',    color: '#777', note: 'kept as-is' },
-      mailto:      { label: 'mailto',      color: '#777', note: 'kept as-is' },
-      tel:         { label: 'tel',         color: '#777', note: 'kept as-is' },
-      anchor:      { label: 'anchor',      color: '#aaa', note: '#-link / empty — review' },
-      other:       { label: 'other',       color: '#b00', note: 'unrecognized — review' },
-    };
-    const linkRows = inputLinks.length === 0
-      ? '<p class="qa-help" style="text-align:center">No <code>href</code> attributes found in the input.</p>'
-      : inputLinks.map((l) => {
-          const meta = typeLabel[l.type] || typeLabel.other;
-          const before = escapeHtml(l.decoded);
-          let beforeAfter = `
-            <div style="font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:11px;line-height:1.5;word-break:break-all;color:#1a2030">
-              ${before}
-            </div>`;
-          if (l.type === 'donate') {
-            const tmpl = donateTemplate(l.decoded);
-            // Highlight the {code} placeholder so the eye picks up the variable parts
-            const tmplHtml = escapeHtml(tmpl).replace(/\{code\}/g,
-              '<span style="background:#0a7;color:#fff;padding:0 4px;border-radius:3px;font-weight:600">{code}</span>');
-            beforeAfter = `
-              <div style="font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:11px;line-height:1.5;word-break:break-all">
-                <div style="display:flex;gap:8px;align-items:flex-start">
-                  <span style="flex:0 0 50px;color:#888;font-size:10px;letter-spacing:0.06em;text-transform:uppercase;font-weight:700;padding-top:1px">before</span>
-                  <span style="flex:1 1 auto;color:#1a2030">${before}</span>
-                </div>
-                <div style="display:flex;gap:8px;align-items:flex-start;margin-top:3px">
-                  <span style="flex:0 0 50px;color:#0a7;font-size:10px;letter-spacing:0.06em;text-transform:uppercase;font-weight:700;padding-top:1px">after</span>
-                  <span style="flex:1 1 auto;color:#1a2030">${tmplHtml}</span>
-                </div>
-              </div>`;
-          }
-          return `
-            <div class="list-item" style="padding:10px 12px;margin-bottom:6px">
-              <div class="row" style="justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:6px">
-                <div class="row" style="gap:6px;align-items:center">
-                  <span class="badge" style="background:${meta.color}22;color:${meta.color};border:1px solid ${meta.color}66;font-size:10px">${meta.label}</span>
-                  <span class="muted" style="font-size:10px">×${l.count}</span>
-                </div>
-                <span class="muted" style="font-size:10px">${meta.note}</span>
-              </div>
-              ${beforeAfter}
-            </div>`;
-        }).join('');
-    const counts = inputLinks.reduce((acc, l) => { acc[l.type] = (acc[l.type] || 0) + 1; return acc; }, {});
-    const summaryBits = ['donate', 'placeholder', 'external', 'mailto', 'tel', 'anchor', 'other']
-      .filter((t) => counts[t])
-      .map((t) => `${counts[t]} ${t}`).join(' · ');
-    linkSummary = `
-      <div class="ed-section">
-        <div class="ed-section-h">
-          <h3>Link summary</h3>
-          <span class="ed-section-tag blue">${inputLinks.length} unique</span>
-        </div>
-        <p class="qa-help">${summaryBits || 'no links found'} — every donate URL shows the rewrite pattern below, where <span style="background:#0a7;color:#fff;padding:0 4px;border-radius:3px;font-weight:600;font-family:ui-monospace,monospace;font-size:11px">{code}</span> is replaced by each of the ${codes3p.length} vendor codes (${codes3p.map((c) => c.toLowerCase()).join(', ')}).</p>
-        ${linkRows}
-      </div>`;
-  }
-
-  return `
-        <div class="ed-section" style="border-top:0;padding-top:0">
-          <div class="ed-section-h"><h3>MB → 3P converter</h3>
-            <span class="ed-section-tag blue">${codes3p.length} codes</span></div>
-          <p class="qa-help">Paste a complete approved prospect-list HTML email (TLD or IC). The converter strips the prospect chrome (unsub strip, sponsor bar, list logo, dark footer), rewrites every donate URL (path <code>-mb</code> → <code>-mb-{code}</code>, <code>utm_medium=tld|ic|prospect</code> → <code>{code}</code>), and emits one full HTML document per 3P vendor code.</p>
-        </div>
-
-        <div class="ed-section">
-          <div class="ed-section-h"><h3>Paste prospect HTML</h3>
-            <span class="muted" style="font-size:11px">${inputBytes.toLocaleString()} chars</span></div>
-          <textarea id="three-p-input" class="qa-textarea mono" style="min-height:220px;font-size:12px"
-            placeholder="<!DOCTYPE html PUBLIC ...&#10;...complete prospect HTML email...&#10;</html>">${escapeHtml(input)}</textarea>
-          <div class="row" style="gap:8px;margin-top:8px;flex-wrap:wrap">
-            <button class="btn primary" id="three-p-convert-btn">Convert to all ${codes3p.length} 3P codes</button>
-            <button class="btn" id="three-p-clear-btn" ${input ? '' : 'disabled'}>Clear paste</button>
-            ${results ? `<button class="btn" id="three-p-download-all-btn">Download all ${codes3p.length} as .zip</button>` : ''}
-          </div>
-          ${statsLine}
-        </div>
-
-        ${linkSummary}
-
-        <div class="ed-section">
-          <div class="ed-section-h"><h3>Generated 3P versions</h3>
-            ${results ? `<span class="ed-section-tag amber">${codes3p.length} ready</span>` : ''}
-          </div>
-          ${resultRows}
-        </div>
-  `;
-}
-
-// Tools menu — a container for one-off tools. Today: the MB → 3P converter and
-// the Claude-powered 3P Vendor Pitch generator.
-function toolsView() {
-  const active = ['pitch', 'caption'].includes(state.toolsActive) ? state.toolsActive : 'converter';
-  const tab = (id, label) =>
-    `<button class="tab ${active === id ? 'on' : ''} tools-switch" data-tools="${id}">${label}</button>`;
-  const body = active === 'pitch' ? pitchView() : active === 'caption' ? captionView() : converterView();
-  return `
-    <div class="qa-column" style="max-width:1100px;gap:10px">
       <section class="panel qa-panel">
         <div class="qa-panel-head">
-          <h2>Tools</h2>
-          <span class="qa-step-chip">one-off tools when the main flow can't help</span>
+          <h2>LP · Landing page</h2>
+          <span class="qa-step-chip">one Aftertone template</span>
         </div>
-        <div class="row" style="gap:6px;padding:0 4px 4px;flex-wrap:wrap">
-          ${tab('converter', 'MB → 3P Converter')}
-          ${tab('pitch', '3P Vendor Pitch')}
-          ${tab('caption', 'Graphic Caption')}
+        <p class="qa-help">Fields start from the Word extract already on the campaign. Hero art follows the selected artist. Edit here, preview live, export HTML. Nothing is published.</p>
+        <div class="qa-field">
+          <div class="qa-flab"><span class="lab">Campaign</span><span class="auto">same object as the editor</span></div>
+          <select id="lp-campaign" class="qa-input">${options}</select>
         </div>
-        ${body}
-      </section>
-    </div>
-  `;
-}
-
-// Render one caption option row with live char counts + lint flags.
-function captionOptionRow(opt, i, p) {
-  const counts = captionCountLabel(opt, { maxChars: p.maxChars });
-  const lint = lintCaption(opt, { maxChars: p.maxChars, maxLines: p.maxLines });
-  const rec = i === p.recommendedIndex;
-  const lines = splitCaptionLines(opt).map((l) => escapeHtml(l)).join('<br>');
-  return `
-    <div class="list-item" style="padding:10px 12px;margin-bottom:6px;${rec ? 'border:1px solid #0a7' : ''}">
-      <div class="row" style="justify-content:space-between;align-items:flex-start;gap:8px">
-        <div style="font-family:Oswald,Arial,sans-serif;font-weight:700;letter-spacing:0.02em;line-height:1.25;color:#1a2030">${lines}</div>
-        <div class="row" style="gap:6px;align-items:center;flex:0 0 auto">
-          ${rec ? '<span class="badge" style="background:#0a722;color:#0a7;border:1px solid #0a766">pick</span>' : ''}
-          <span class="badge ${lint.ok ? '' : 'warn'}" style="font-family:ui-monospace,monospace;font-size:11px">${counts}</span>
-          <button class="qa-tbtn" data-cap-copy="${i}">Copy</button>
-        </div>
-      </div>
-      ${lint.ok ? '' : `<div class="qa-help" style="color:#b00;margin-top:4px">${lint.issues.map(escapeHtml).join(' · ')}</div>`}
-    </div>`;
-}
-
-function captionView() {
-  const p = state.caption;
-  const notes = state.captionNotes || [];
-
-  const notesBlock = `
-    <div class="ed-section">
-      <div class="ed-section-h"><h3>Standing notes → bake into SIGNAL</h3>
-        <span class="ed-section-tag ${notes.length ? 'amber' : 'blue'}">${notes.length}</span></div>
-      <p class="qa-help">Caption rules you've saved — sent to Claude every time and kept as the backlog to hard-code.</p>
-      ${notes.length === 0
-        ? '<p class="qa-help" style="text-align:center">None yet. Give feedback below, then “Save as standing note”.</p>'
-        : notes.map((n, i) => `
-          <div class="list-item" style="padding:8px 12px;margin-bottom:6px">
-            <div class="row" style="justify-content:space-between;gap:8px;align-items:flex-start">
-              <div style="font-size:13px;line-height:1.5;color:#1a2030">${escapeHtml(n.text || '')}</div>
-              <button class="qa-tbtn" data-cap-note-del="${i}" title="Remove">✕</button>
-            </div>
-          </div>`).join('')}
-    </div>`;
-
-  const sourceSel = `
-    <div class="ed-section" style="border-top:0;padding-top:0">
-      <div class="ed-section-h"><h3>Graphic Caption</h3>
-        <span class="ed-section-tag blue">Claude-powered</span></div>
-      <p class="qa-help">Banner copy for a fundraising graphic. Proof on line 1, your real CTA on line 2, every line within the PSD box. Paste the creative (or pick a campaign) so Claude has the story.</p>
-      <label class="qa-label">Source
-        <select id="cap-source" class="qa-input">
-          <option value="paste" ${p.source === 'paste' ? 'selected' : ''}>Paste creative (HTML or plain text)</option>
-          <option value="campaign" ${p.source === 'campaign' ? 'selected' : ''}>Select an uploaded campaign</option>
-        </select>
-      </label>
-    </div>`;
-
-  let sourceInput = '';
-  if (p.source === 'campaign') {
-    const rows = store.list();
-    const opts = rows.length
-      ? rows.map((c) => `<option value="${c.id}" ${p.campaignId === c.id ? 'selected' : ''}>${escapeHtml((c.sourceId || '').toUpperCase())} · ${escapeHtml(c.slug || c.id)}</option>`).join('')
-      : '<option value="">(no campaigns uploaded yet)</option>';
-    sourceInput = `
-      <div class="ed-section">
-        <label class="qa-label">Campaign
-          <select id="cap-campaign" class="qa-input">
-            <option value="">Choose a campaign…</option>
-            ${opts}
-          </select>
-        </label>
-      </div>`;
-  } else {
-    sourceInput = `
-      <div class="ed-section">
-        <div class="ed-section-h"><h3>Paste creative (HTML or plain text)</h3>
-          <span class="muted" style="font-size:11px">${(p.inputHtml || '').length.toLocaleString()} chars</span></div>
-        <textarea id="cap-input" class="qa-textarea mono" style="min-height:150px;font-size:12px"
-          placeholder="Paste the email copy or story behind the graphic…">${escapeHtml(p.inputHtml || '')}</textarea>
-      </div>`;
-  }
-
-  const fields = `
-    <div class="ed-section">
-      <div class="ed-section-h"><h3>Brief</h3></div>
-      <label class="qa-label">Must-haves (non-negotiables the caption must carry)
-        <textarea id="cap-musthaves" class="qa-textarea" style="min-height:56px" placeholder="e.g. the $12B figure · caught on camera (not alleged)">${escapeHtml(p.mustHaves || '')}</textarea>
-      </label>
-      <label class="qa-label">Series CTA (line 2 — not “DONATE”)
-        <input id="cap-cta" class="qa-input" value="${escapeAttr(p.cta || '')}" placeholder="e.g. SPONSOR THE INVESTIGATION">
-      </label>
-      <label class="qa-label">Image / still being set (what the picture already shows)
-        <textarea id="cap-image" class="qa-textarea" style="min-height:48px" placeholder="e.g. James being removed from the store">${escapeHtml(p.imageContext || '')}</textarea>
-      </label>
-      <div class="row" style="gap:8px;flex-wrap:wrap">
-        <label class="qa-label" style="flex:1 1 120px">Chars / line
-          <input id="cap-maxchars" class="qa-input" type="number" min="8" max="80" value="${p.maxChars}">
-        </label>
-        <label class="qa-label" style="flex:1 1 120px">Lines
-          <input id="cap-maxlines" class="qa-input" type="number" min="1" max="4" value="${p.maxLines}">
-        </label>
-      </div>
-      <p class="qa-help">Set to your PSD text box. Default is the BigNoodleTitling banner: 2 lines × ~28 chars.</p>
-      <div class="row" style="gap:8px;margin-top:6px">
-        <button class="btn primary" id="cap-generate-btn" ${state.captionBusy ? 'disabled' : ''}>
-          ${state.captionBusy ? 'Writing…' : (p.options.length ? 'Regenerate' : 'Write captions with Claude')}</button>
-      </div>
-      ${state.captionError ? `<p class="qa-help" style="color:#b00">${escapeHtml(state.captionError)}</p>` : ''}
-    </div>`;
-
-  const output = p.options.length ? `
-    <div class="ed-section">
-      <div class="ed-section-h"><h3>Caption options</h3>
-        <span class="ed-section-tag amber">${p.options.length}</span></div>
-      ${p.options.map((o, i) => captionOptionRow(o, i, p)).join('')}
-      ${p.rationale ? `<p class="qa-help"><strong>Why the pick:</strong> ${escapeHtml(p.rationale)}</p>` : ''}
-      ${p.imageNote ? `<p class="qa-help"><strong>Let the image carry:</strong> ${escapeHtml(p.imageNote)}</p>` : ''}
-      ${p.accuracyFlag ? `<p class="qa-help" style="color:#a60"><strong>Accuracy flag:</strong> ${escapeHtml(p.accuracyFlag)}</p>` : ''}
-      <div class="ed-section-h" style="margin-top:14px"><h3>Need changes?</h3></div>
-      <textarea id="cap-feedback" class="qa-textarea" style="min-height:60px"
-        placeholder="e.g. name the actor on option 2 · trim to fit · lead with the number">${escapeHtml(p.feedback || '')}</textarea>
-      <div class="row" style="gap:8px;margin-top:8px;flex-wrap:wrap">
-        <button class="btn primary" id="cap-revise-btn" ${state.captionBusy ? 'disabled' : ''}>${state.captionBusy ? 'Revising…' : 'Revise with Claude'}</button>
-        <button class="btn" id="cap-savenote-btn">Save as standing note</button>
-      </div>
-    </div>` : '';
-
-  return `
-    ${notesBlock}
-    ${sourceSel}
-    ${sourceInput}
-    ${fields}
-    ${output}
-    <div class="ed-section">
-      <div class="row" style="gap:8px"><button class="btn" id="cap-clear-btn">Clear caption draft</button></div>
-    </div>
-  `;
-}
-
-function pitchView() {
-  const p = state.pitch;
-  const notes = state.pitchNotes || [];
-  const assembled = p.blurb
-    ? buildVendorPitch({
-        greeting: p.greeting,
-        blurb: p.blurb,
-        sender: p.sender,
-        subject: p.subject,
-        subjectOptions: p.subjectMode === 'options' ? (p.subjectOptions || []) : [],
-        preview: p.preview,
-        signoff: p.signoff,
-      })
-    : '';
-
-  // Standing-notes reminder — recurring change-requests to eventually bake into
-  // SIGNAL. Applied to every generation AND shown here as a backlog.
-  const notesBlock = `
-    <div class="ed-section">
-      <div class="ed-section-h"><h3>Standing notes → bake into SIGNAL</h3>
-        <span class="ed-section-tag ${notes.length ? 'amber' : 'blue'}">${notes.length}</span></div>
-      <p class="qa-help">Saved change-requests. These are sent to Claude on every generation (so pitches keep improving) and kept here as a reminder of what to hard-code into SIGNAL later.</p>
-      ${notes.length === 0
-        ? '<p class="qa-help" style="text-align:center">None yet. Give feedback below, then “Save as standing note”.</p>'
-        : notes.map((n, i) => `
-          <div class="list-item" style="padding:8px 12px;margin-bottom:6px">
-            <div class="row" style="justify-content:space-between;gap:8px;align-items:flex-start">
-              <div style="font-size:13px;line-height:1.5;color:#1a2030">${escapeHtml(n.text || '')}</div>
-              <button class="qa-tbtn" data-pitch-note-del="${i}" title="Remove">✕</button>
-            </div>
-          </div>`).join('')}
-    </div>`;
-
-  const sourceSel = `
-    <div class="ed-section" style="border-top:0;padding-top:0">
-      <div class="ed-section-h"><h3>3P Vendor Pitch</h3>
-        <span class="ed-section-tag blue">Claude-powered</span></div>
-      <p class="qa-help">Draft the outreach email you send to a 3P list vendor. Paste the creative (or pick a campaign) so Claude has the body copy, enter sender/subject/preview, then generate and refine.</p>
-      <label class="qa-label">Source
-        <select id="pitch-source" class="qa-input">
-          <option value="paste" ${p.source === 'paste' ? 'selected' : ''}>Paste creative (HTML or plain text)</option>
-          <option value="campaign" ${p.source === 'campaign' ? 'selected' : ''}>Select an uploaded campaign</option>
-        </select>
-      </label>
-    </div>`;
-
-  let sourceInput = '';
-  if (p.source === 'campaign') {
-    const rows = store.list();
-    const opts = rows.length
-      ? rows.map((c) => `<option value="${c.id}" ${p.campaignId === c.id ? 'selected' : ''}>${escapeHtml((c.sourceId || '').toUpperCase())} · ${escapeHtml(c.slug || c.id)}</option>`).join('')
-      : '<option value="">(no campaigns uploaded yet)</option>';
-    sourceInput = `
-      <div class="ed-section">
-        <label class="qa-label">Campaign
-          <select id="pitch-campaign" class="qa-input">
-            <option value="">Choose a campaign…</option>
-            ${opts}
-          </select>
-        </label>
-        <p class="qa-help">Fills Sender, Subject and Preview; the body copy Claude reads comes from the campaign.</p>
-      </div>`;
-  } else {
-    sourceInput = `
-      <div class="ed-section">
-        <div class="ed-section-h"><h3>Paste creative (HTML or plain text)</h3>
-          <span class="muted" style="font-size:11px">${(p.inputHtml || '').length.toLocaleString()} chars</span></div>
-        <p class="qa-help">This is the body copy Claude reads to write the summary. HTML is fine — tags are stripped automatically.</p>
-        <textarea id="pitch-input" class="qa-textarea mono" style="min-height:180px;font-size:12px"
-          placeholder="Paste the approved creative — full HTML or just the copy…">${escapeHtml(p.inputHtml || '')}</textarea>
-      </div>`;
-  }
-
-  const field = (id, label, value, ph = '') =>
-    `<label class="qa-label">${label}
-      <input id="${id}" class="qa-input" value="${escapeAttr(value || '')}" placeholder="${escapeAttr(ph)}">
-    </label>`;
-
-  const optionsMode = p.subjectMode === 'options';
-  const subjectField = optionsMode
-    ? `<p class="qa-help" style="margin:2px 0 0">Claude will propose 3 grounded subject options on generate.</p>`
-    : field('pitch-subject', 'Subject', p.subject);
-
-  const fields = `
-    <div class="ed-section">
-      <div class="ed-section-h"><h3>Fields</h3></div>
-      ${field('pitch-sender', 'Sender', p.sender, "e.g. James O'Keefe")}
-      <label class="qa-label" style="display:flex;align-items:center;gap:8px;flex-direction:row">
-        <input type="checkbox" id="pitch-subject-mode" ${optionsMode ? 'checked' : ''} style="width:auto">
-        Let Claude suggest subject options (3)
-      </label>
-      ${subjectField}
-      <label class="qa-label">Preview
-        <textarea id="pitch-preview" class="qa-textarea" style="min-height:52px">${escapeHtml(p.preview || '')}</textarea>
-      </label>
-      <div class="row" style="gap:8px;flex-wrap:wrap;align-items:flex-end">
-        <div style="flex:1 1 220px">
-          ${field('pitch-greeting', 'Greeting', p.greeting, 'Good morning,')}
-        </div>
-        <button class="btn" id="pitch-greeting-flip" title="Cycle morning / afternoon / evening" style="flex:0 0 auto">⇄ time</button>
-        <div style="flex:1 1 180px">
-          ${field('pitch-signoff', 'Sign-off name', p.signoff, 'Chris')}
-        </div>
-      </div>
-      <div class="row" style="gap:8px;margin-top:8px">
-        <button class="btn primary" id="pitch-generate-btn" ${state.pitchBusy ? 'disabled' : ''}>
-          ${state.pitchBusy ? 'Generating…' : (p.blurb ? 'Regenerate' : 'Generate pitch with Claude')}</button>
-      </div>
-      ${state.pitchError ? `<p class="qa-help" style="color:#b00">${escapeHtml(state.pitchError)}</p>` : ''}
-    </div>`;
-
-  const output = p.blurb ? `
-    <div class="ed-section">
-      <div class="ed-section-h"><h3>Pitch email</h3>
-        <span class="ed-section-tag amber">ready</span></div>
-      <textarea id="pitch-output" class="qa-textarea" style="min-height:260px;font-size:13px;line-height:1.5">${escapeHtml(assembled)}</textarea>
-      <div class="row" style="gap:8px;margin-top:8px;flex-wrap:wrap">
-        <button class="btn primary" id="pitch-copy-btn">Copy pitch</button>
-      </div>
-      <div class="ed-section-h" style="margin-top:14px"><h3>Need changes?</h3></div>
-      <p class="qa-help">Tell Claude what to change and regenerate. If it's a rule you'll always want, save it as a standing note so it applies every time (and reminds us to build it into SIGNAL).</p>
-      <textarea id="pitch-feedback" class="qa-textarea" style="min-height:70px"
-        placeholder="e.g. Make it two sentences · lead with the dollar figure · mention this is Part 1">${escapeHtml(p.feedback || '')}</textarea>
-      <div class="row" style="gap:8px;margin-top:8px;flex-wrap:wrap">
-        <button class="btn primary" id="pitch-revise-btn" ${state.pitchBusy ? 'disabled' : ''}>${state.pitchBusy ? 'Revising…' : 'Revise with Claude'}</button>
-        <button class="btn" id="pitch-savenote-btn">Save as standing note</button>
-      </div>
-    </div>` : '';
-
-  return `
-    ${notesBlock}
-    ${sourceSel}
-    ${sourceInput}
-    ${fields}
-    ${output}
-    <div class="ed-section">
-      <div class="row" style="gap:8px"><button class="btn" id="pitch-clear-btn">Clear pitch draft</button></div>
-    </div>
-  `;
-}
-
-function rentalsView() {
-  const draft = state.rentalDraft || {
-    lists: ['ic', 'tld'], vendor: 'donorbureau', donorBureauPaste: '',
-    olympic: { sponsor: '', creativeId: '', subject: '', fromAlias: '', landing: '', preview: '' },
-  };
-  const rentals = state.rentals || [];
-
-  const listChips = [
-    { id: 'ic',  label: 'IC',  full: 'Independent Citizen' },
-    { id: 'tld', label: 'TLD', full: 'The Liberty Dispatch' },
-  ].map((l) => {
-    const on = draft.lists.includes(l.id);
-    return `<button class="qa-list-chip ${on ? 'on' : ''}" data-toggle-rental-list="${l.id}" title="${escapeAttr(l.full)}">${l.label}</button>`;
-  }).join('');
-
-  const vendorChips = [
-    { id: 'donorbureau', label: 'Donor Bureau' },
-    { id: 'olympic',     label: 'Olympic Media' },
-  ].map((v) => `<button class="qa-type-chip ${draft.vendor === v.id ? 'on' : ''}" data-set-rental-vendor="${v.id}">${escapeHtml(v.label)}</button>`).join('');
-
-  // Vendor-specific intake — DonorBureau (paste) vs Olympic (form fields)
-  const vendorIntake = draft.vendor === 'donorbureau'
-    ? `
-      <div class="qa-field">
-        <div class="qa-flab"><span class="lab">Donor Bureau paste</span><span class="auto">paste portal page</span></div>
-        <textarea id="rental-paste" class="qa-textarea" style="min-height:160px"
-          placeholder="Paste the entire rental company page content (Client Name, Creative ID, Subject/Title, From Alias, Test Send, Landing Page, Creative Message, etc.)">${escapeHtml(draft.donorBureauPaste || '')}</textarea>
-        <div class="row" style="margin-top:8px;gap:8px;flex-wrap:wrap">
-          <button class="btn primary" id="rental-parse-btn">Parse paste &amp; apply to all uploads</button>
-          <span class="muted" style="font-size:11px">applies the parsed clientName / subject / fromAlias / landing to every rental row below</span>
-        </div>
-      </div>`
-    : `
-      <div class="qa-row-split">
-        <div class="qa-field qa-half">
-          <div class="qa-flab"><span class="lab">Sponsor / Client Name</span></div>
-          <input id="rental-olympic-sponsor" class="qa-input" value="${escapeAttr(draft.olympic?.sponsor || '')}" placeholder="e.g. Turning Point PAC">
-        </div>
-        <div class="qa-field qa-half">
-          <div class="qa-flab"><span class="lab">Creative ID</span><span class="auto">optional</span></div>
-          <input id="rental-olympic-creative" class="qa-input" value="${escapeAttr(draft.olympic?.creativeId || '')}" placeholder="OM-TPPAC-6">
-        </div>
-      </div>
-      <div class="qa-field">
-        <div class="qa-flab"><span class="lab">Subject Line</span></div>
-        <input id="rental-olympic-subject" class="qa-input" value="${escapeAttr(draft.olympic?.subject || '')}" placeholder="Subject line as provided by Olympic">
-      </div>
-      <div class="qa-row-split">
-        <div class="qa-field qa-half">
-          <div class="qa-flab"><span class="lab">From Alias</span></div>
-          <input id="rental-olympic-from" class="qa-input" value="${escapeAttr(draft.olympic?.fromAlias || '')}" placeholder="Tyler Bowyer">
-        </div>
-        <div class="qa-field qa-half">
-          <div class="qa-flab"><span class="lab">Landing Page</span><span class="auto">auto-detect from HTML if blank</span></div>
-          <input id="rental-olympic-landing" class="qa-input mono" value="${escapeAttr(draft.olympic?.landing || '')}" placeholder="https://...?utm_term=mb">
-        </div>
-      </div>
-      <div class="qa-field">
-        <div class="qa-flab"><span class="lab">Preview text</span><span class="auto">preheader</span></div>
-        <input id="rental-olympic-preview" class="qa-input" value="${escapeAttr(draft.olympic?.preview || '')}" placeholder="What shows in the inbox preview">
-      </div>
-      <div class="row" style="margin-top:8px;gap:8px;flex-wrap:wrap">
-        <button class="btn primary" id="rental-olympic-apply-btn">Apply to all uploads</button>
-        <span class="muted" style="font-size:11px">writes these fields onto every rental row below</span>
-      </div>`;
-
-  // Per-rental rows
-  const rentalRows = rentals.length === 0
-    ? '<p class="qa-help" style="text-align:center;padding:14px 0">No rentals uploaded yet. Drop one or more <code>.html</code> files above to get started.</p>'
-    : rentals.map((r, i) => {
-        const errs = validateRentalForPush(r);
-        const valid = errs.length === 0;
-        const statusChip = valid
-          ? `<span class="badge ok">ready</span>`
-          : `<span class="badge warn" title="missing: ${escapeAttr(errs.join(', '))}">missing ${errs.length}</span>`;
-        const pushChips = ['ic', 'tld'].map((listKey) => {
-          if (!draft.lists.includes(listKey)) return '';
-          const status = (r.pushStatus || {})[listKey];
-          const cls = status === 'success' ? 'ok' : status === 'error' ? 'warn' : '';
-          return `<span class="badge ${cls}">${listKey.toUpperCase()}: ${status || 'pending'}</span>`;
-        }).join(' ');
-        const missingSubjects = ['ic', 'tld'].filter((listKey) => !String(r.formData?.[listKey === 'ic' ? 'subjectIc' : 'subjectTld'] || '').trim());
-        const subjectFallbackWarning = missingSubjects.length
-          ? `<p class="qa-help" style="margin:6px 0 0;color:#9a5a00"><strong>Subject fallback:</strong> ${missingSubjects.map((key) => key.toUpperCase()).join(' + ')} will use the other list’s subject.</p>`
-          : '';
-        return `
-          <div class="list-item" style="margin-bottom:8px">
-            <div class="row" style="justify-content:space-between;align-items:center;flex-wrap:wrap">
-              <div>
-                <strong>${escapeHtml(r.fileName)}</strong>
-                <span class="muted" style="font-size:11px"> · ${(r.fileSize || 0).toLocaleString()} bytes</span>
-              </div>
-              <div class="row" style="gap:6px;flex-wrap:wrap">
-                ${statusChip}${pushChips ? ' ' + pushChips : ''}
-                <button class="qa-tbtn" data-rental-preview="${r.id}" title="Toggle the IC / TLD wrapped preview for this rental">${state.rentalPreviewId === r.id ? 'Hide preview' : 'Preview'}</button>
-                <button class="qa-tbtn" data-rental-remove="${r.id}" title="Remove this rental from the batch">Remove</button>
-              </div>
-            </div>
-            <div class="qa-row-split" style="margin-top:8px">
-              <div class="qa-field qa-half">
-                <div class="qa-flab"><span class="lab">Client / Sponsor</span></div>
-                <input class="qa-input" data-rental-field="${r.id}|clientName" value="${escapeAttr(r.formData.clientName || '')}" placeholder="NCPD / Turning Point">
-              </div>
-              <div class="qa-field qa-half">
-                <div class="qa-flab"><span class="lab">Campaign title</span><span class="auto">Sendy draft name</span></div>
-                <input class="qa-input" data-rental-field="${r.id}|campaignTitle" value="${escapeAttr(r.formData.campaignTitle || '')}" placeholder="Atlas ( Atlas Shrugged Day ) [OC] - 09/02/26">
-              </div>
-            </div>
-            <div class="qa-row-split">
-              <div class="qa-field qa-half">
-                <div class="qa-flab"><span class="lab">IC subject</span><span class="auto">optional override</span></div>
-                <input class="qa-input" data-rental-field="${r.id}|subjectIc" value="${escapeAttr(r.formData.subjectIc || '')}" placeholder="Falls back to TLD subject when blank">
-              </div>
-              <div class="qa-field qa-half">
-                <div class="qa-flab"><span class="lab">TLD subject</span><span class="auto">optional override</span></div>
-                <input class="qa-input" data-rental-field="${r.id}|subjectTld" value="${escapeAttr(r.formData.subjectTld || '')}" placeholder="Falls back to IC subject when blank">
-              </div>
-            </div>
-            ${subjectFallbackWarning}
-            <div class="qa-row-split">
-              <div class="qa-field qa-half">
-                <div class="qa-flab"><span class="lab">From Alias</span></div>
-                <input class="qa-input" data-rental-field="${r.id}|fromAlias" value="${escapeAttr(r.formData.fromAlias || '')}">
-              </div>
-              <div class="qa-field qa-half">
-                <div class="qa-flab"><span class="lab">Landing page</span></div>
-                <input class="qa-input mono" data-rental-field="${r.id}|landingPage" value="${escapeAttr(r.formData.landingPage || '')}" placeholder="https://...?utm_term=mb">
-              </div>
+        <div class="qa-row-split" style="align-items:stretch;gap:16px;margin-top:8px">
+          <div style="flex:1;min-width:0">
+            <div class="qa-field">
+              <div class="qa-flab"><span class="lab">Headline</span></div>
+              <input id="lp-headline" class="qa-input" value="${escapeAttr(draft.headline)}" placeholder="Page headline">
             </div>
             <div class="qa-field">
-              <div class="qa-flab"><span class="lab">Preview text</span></div>
-              <input class="qa-input" data-rental-field="${r.id}|preheader" value="${escapeAttr(r.formData.preheader || '')}">
+              <div class="qa-flab"><span class="lab">Subhead</span></div>
+              <input id="lp-subhead" class="qa-input" value="${escapeAttr(draft.subhead)}" placeholder="Supporting line">
             </div>
-            ${state.rentalPreviewId === r.id ? rentalPreviewPane(r, draft.lists) : ''}
-          </div>`;
-      }).join('');
-
-  return `
-    <div class="qa-column" style="max-width:1100px;gap:10px">
-      <section class="panel qa-panel">
-        <div class="qa-panel-head">
-          <h2>Rentals · batch upload</h2>
-          <span class="qa-step-chip">Sponsored MB · IC + TLD</span>
-        </div>
-
-        <div class="ed-section" style="border-top:0;padding-top:0">
-          <div class="ed-section-h"><h3>Destination lists</h3>
-            <span class="ed-section-tag blue">${draft.lists.length} selected</span></div>
-          <div class="qa-amt-row">${listChips}</div>
-          <p class="qa-help">Each rental in the batch will be wrapped with the proper IC and/or TLD shell (sponsor bar with the list wordmark + list-specific footer with disclaimer + unsub).</p>
-        </div>
-
-        <div class="ed-section">
-          <div class="ed-section-h"><h3>Vendor / rental source</h3></div>
-          <div class="qa-amt-row" style="margin-bottom:10px">${vendorChips}</div>
-          ${vendorIntake}
-        </div>
-
-        <div class="ed-section">
-          <div class="ed-section-h"><h3>Upload HTML files</h3>
-            <span class="ed-section-tag amber">multi-upload</span></div>
-          <div class="row" style="gap:8px;flex-wrap:wrap;align-items:center">
-            <input type="file" id="rental-files-input" accept=".html,.htm" multiple>
-            <button type="button" class="btn" id="rental-folder-btn">Choose folder</button>
-            <input type="file" id="rental-folder-input" webkitdirectory style="display:none" accept=".html,.htm">
-            <span class="muted" style="font-size:11px">drop one or many <code>.html</code> files — each becomes a rental row</span>
+            <div class="qa-field">
+              <div class="qa-flab"><span class="lab">Supporting copy</span></div>
+              <textarea id="lp-copy" class="qa-input" rows="8" placeholder="Landing page body">${escapeHtml(draft.supportingCopy)}</textarea>
+            </div>
+            <div class="qa-row-split">
+              <div class="qa-field qa-half">
+                <div class="qa-flab"><span class="lab">CTA label</span></div>
+                <input id="lp-cta-label" class="qa-input" value="${escapeAttr(draft.ctaLabel)}" placeholder="Listen now">
+              </div>
+              <div class="qa-field qa-half">
+                <div class="qa-flab"><span class="lab">CTA URL</span></div>
+                <input id="lp-cta-url" class="qa-input mono" value="${escapeAttr(draft.ctaUrl)}" placeholder="https://…">
+              </div>
+            </div>
+            <div class="row" style="gap:8px;margin-top:8px">
+              <button type="button" class="btn primary" id="lp-export-btn">Export HTML</button>
+            </div>
           </div>
-          ${state.rentalLog ? `<p class="qa-help" style="margin-top:8px"><em>${escapeHtml(state.rentalLog)}</em></p>` : ''}
-        </div>
-
-        <div class="ed-section">
-          <div class="ed-section-h"><h3>Batch (${rentals.length})</h3>
-            ${rentals.length > 0 ? `<button type="button" class="qa-tbtn" id="rental-clear-btn">Clear all</button>` : ''}
+          <div style="flex:1;min-width:0">
+            <div class="qa-flab"><span class="lab">Live preview</span><span class="auto">${escapeHtml(draft.artistName)}</span></div>
+            <iframe id="lp-preview" sandbox="allow-same-origin" srcdoc="${escapeAttr(preview)}"
+              style="width:100%;height:720px;border:1px solid #d8e2ee;border-radius:8px;background:#111" title="Landing page preview"></iframe>
           </div>
-          ${rentalRows}
-        </div>
-
-        <div class="ed-section">
-          <div class="ed-section-h"><h3>Push to Sendy</h3></div>
-          <div class="row" style="gap:8px;flex-wrap:wrap">
-            <button class="btn primary" id="rental-dry-push-btn" ${rentals.length === 0 || draft.lists.length === 0 ? 'disabled' : ''}>Dry-push all rentals</button>
-            <button class="btn warn" id="rental-live-push-btn" ${rentals.length === 0 || draft.lists.length === 0 ? 'disabled' : ''}>Live push to Sendy</button>
-            <button class="btn" id="rental-export-zip-btn" ${rentals.length === 0 ? 'disabled' : ''}>Download all wrapped HTML (zip)</button>
-          </div>
-          <p class="qa-help">Dry-push validates the wrapped HTML + required fields without hitting the network. Live push posts each (rental × list) straight to LiberSend as a Sendy <strong>DRAFT</strong> (never sends) — same brand config as the campaign Editor's Sendy Poster. A human still opens Sendy and hits send.</p>
         </div>
       </section>
     </div>
   `;
 }
+
 
 function progressView(c) {
   if (!c) return `<section class="panel"><p class="muted">Open a campaign first from Home or Campaigns.</p></section>`;
@@ -1919,28 +1506,20 @@ function editorView(c) {
 
   // Build render opts based on what variant we're showing
   const previewOpts = { includeFullDocument: false };
-  if (state.variantKey === 'MB') previewOpts.destId = state.previewMbDestId;
+  if (state.variantKey === 'AM') previewOpts.destId = state.previewAmDestId;
   if (state.variantKey === '3P') previewOpts.threePCode = state.previewThreePCode;
   const resolvedPreview = render(c, state.variantKey, previewOpts);
 
-  const variant = c.variants[state.variantKey];
-
   // Per-client variant tab list — drop OHF when client isn't LG-OMG.
   // 3P stays so the editor can preview each 3P-code routing of the same creative.
-  const availableVariants = ['HF', ...(isLgOmg ? ['OHF'] : []), 'MB', '3P'];
+  const availableVariants = ['HF', ...(isLgOmg ? ['OHF'] : []), 'AM', '3P'];
 
   // ---- Computed bits ----
   const subjects = c.base.subjects || [];
   const selectedSubjectId = c.base.defaultSubjectId || subjects[0]?.id;
-  const amount = c.base.defaultDonationAmount || 35;
-  const recurring = !!c.base.defaultDonationRecurring;
   const type = c.type || 'video';
   const enabledCodes = new Set(c.lpConfig.listCodes || []);
-  const variantApprovalChips = availableVariants.map((v) => {
-    const av = c.variants?.[v];
-    const cls = av?.approved ? 'ok' : av?.dirtyAt ? 'warn' : '';
-    return `<span class="badge ${cls}">${v}: ${av?.approved ? 'approved' : av?.dirtyAt ? 'dirty' : 'pending'}</span>`;
-  }).join(' ');
+  const workChips = campaignWorkChipsHtml(c);
 
   const subjectPicker = subjects.length === 0
     ? '<p class="qa-help">No subjects yet. Add one to continue.</p>'
@@ -1951,7 +1530,7 @@ function editorView(c) {
         </button>
       `).join('');
 
-  const listChips = ['HF', 'OHF', 'MB'].map((code) => {
+  const listChips = ['HF', 'OHF', 'AM'].map((code) => {
     const ohfDisabled = code === 'OHF' && !isLgOmg;
     const cls = ohfDisabled ? 'disabled' : (enabledCodes.has(code) ? 'on' : '');
     return `<button class="qa-list-chip ${cls}" ${ohfDisabled ? 'disabled' : ''} data-toggle-listcode="${code}">${code}</button>`;
@@ -1976,23 +1555,24 @@ function editorView(c) {
         <div class="ed-variant-bar">
           <span class="ed-variant-label">Variant</span>
           ${availableVariants.map(v => {
-            const av = c.variants?.[v] || {};
             const onCls = state.variantKey === v ? 'on' : '';
-            const tag = av.approved ? '✓' : av.dirtyAt ? '•' : '';
-            return `<button class="tab ${onCls} pick-variant" data-v="${v}">${v}${tag ? ` <span style="opacity:.7">${tag}</span>` : ''}</button>`;
+            return `<button class="tab ${onCls} pick-variant" data-v="${v}">${v}</button>`;
           }).join('')}
-          <span class="muted">Editing: <strong>${state.variantKey}</strong> · ${variant.approved ? 'approved' : variant.dirtyAt ? 'dirty' : 'pending'}</span>
+          <span class="muted">Previewing <strong>${state.variantKey}</strong></span>
           <button type="button" class="qa-tbtn" id="ed-export-html-btn"
-                  title="Download the full canonical email HTML for this variant ${state.variantKey === 'MB' ? `(IC vs TLD = whichever you have selected in the preview)` : state.variantKey === '3P' ? `(uses the 3P code in the preview cycler)` : ``}">
+                  title="Download the full canonical email HTML for this variant ${state.variantKey === 'AM' ? `(IC vs TLD = whichever you have selected in the preview)` : state.variantKey === '3P' ? `(uses the 3P code in the preview cycler)` : ``}">
             ⬇ Export HTML
           </button>
-          <button type="button" class="qa-tbtn" id="ed-export-mb-both-btn" title="Zip with MB-IC and MB-TLD HTML">
-            ⬇ MB IC + TLD
+          <button type="button" class="qa-tbtn" id="ed-export-am-both-btn" title="Zip with AM-Setlist and AM-B-Side HTML">
+            ⬇ AM Setlist + TLD
           </button>
           <button type="button" class="qa-tbtn" id="ed-export-all-3p-btn" title="Zip with all 11 3P vendor HTML files">
             ⬇ All 3P
           </button>
-          <span class="row" style="gap:5px;margin-left:auto;flex-wrap:wrap">${variantApprovalChips}</span>
+          <span class="row" style="gap:5px;margin-left:auto;flex-wrap:wrap;align-items:center">
+            <span class="muted" style="font-size:11px">${c.completedAt ? 'Approved' : 'Written for'}</span>
+            ${workChips}
+          </span>
         </div>
 
         <!-- Claude assist — render a generator inline, preloaded with this campaign -->
@@ -2000,16 +1580,11 @@ function editorView(c) {
           <span class="muted" style="font-size:12px">Claude assist:</span>
           <button type="button" class="qa-tbtn ${state.editorAssist === 'pitch' ? 'on' : ''}" data-open-tool="pitch" data-id="${c.id}">✎ Vendor pitch</button>
           <button type="button" class="qa-tbtn ${state.editorAssist === 'caption' ? 'on' : ''}" data-open-tool="caption" data-id="${c.id}">✎ Graphic caption</button>
-          <button type="button" class="qa-tbtn ${state.editorLp ? 'on' : ''}" id="editor-lp-btn">◱ LP: clone pages</button>
+          <button type="button" class="qa-tbtn" id="editor-lp-btn">Edit LP</button>
         </div>
-        ${editorLpPanel(c)}
         ${state.editorAssist ? `
-          <div class="ed-section" style="border:1px solid #cdd9e8;border-radius:10px;background:rgba(255,255,255,0.5);padding:4px 12px 12px;margin-bottom:10px">
-            <div class="ed-section-h">
-              <h3>Claude assist · ${state.editorAssist === 'pitch' ? 'Vendor Pitch' : 'Graphic Caption'}</h3>
-              <button type="button" class="qa-tbtn" id="editor-assist-close">Close ✕</button>
-            </div>
-            ${state.editorAssist === 'pitch' ? pitchView() : captionView()}
+          <div class="ed-assist">
+            ${state.editorAssist === 'pitch' ? pitchView(state, { embedded: true }) : captionView(state, { embedded: true })}
           </div>` : ''}
 
         <div class="ed-grid">
@@ -2020,7 +1595,7 @@ function editorView(c) {
               <div class="ed-section-h">
                 <h3>Campaign basics</h3>
                 <button type="button" class="qa-amt-chip" id="ed-export-ai-bundle-btn"
-                  title="Zip: all HTML variants (HF, MB IC/TLD, 11×3P) + ai-brief.md for graphic captions">
+                  title="Zip: all HTML variants (HF, AM Setlist/TLD, 11×3P) + ai-brief.md for graphic captions">
                   ↓ AI bundle
                 </button>
               </div>
@@ -2044,35 +1619,25 @@ function editorView(c) {
 
               <div class="qa-row-split">
                 <div class="qa-field qa-half">
-                  <div class="qa-flab"><span class="lab">Slug</span><span class="auto">drives donation URLs</span></div>
+                  <div class="qa-flab"><span class="lab">Slug</span><span class="auto">filename + title</span></div>
                   <input id="ed-slug" class="qa-input mono" value="${escapeAttr(c.slug)}" placeholder="campaign-slug">
                 </div>
                 <div class="qa-field qa-half">
-                  <div class="qa-flab"><span class="lab">Client</span><span class="auto" style="color:rgba(10,39,70,0.4);background:transparent;border-color:transparent">fixed at create</span></div>
-                  <div class="qa-readonly-display">
-                    <strong>${escapeHtml(CLIENTS[c.sourceId]?.shortName || c.sourceId)}</strong>
-                    <span style="opacity:0.7"> · ${escapeHtml(CLIENTS[c.sourceId]?.displayName || '')}</span>
-                  </div>
+                  <div class="qa-flab"><span class="lab">Client</span><span class="auto">swaps logo, signature, footer, house list</span></div>
+                  <select id="ed-source" class="qa-input">
+                    ${Object.values(CLIENTS).map((cl) => `
+                      <option value="${escapeAttr(cl.id)}" ${cl.id === c.sourceId ? 'selected' : ''}>${escapeHtml(cl.shortName)} · ${escapeHtml(cl.displayName)}</option>
+                    `).join('')}
+                  </select>
                 </div>
               </div>
 
-              <div class="qa-row-split">
-                <div class="qa-field qa-half">
-                  <div class="qa-flab"><span class="lab">Type</span></div>
-                  <div class="qa-amt-row">
-                    <button class="qa-type-chip ${type === 'video' ? 'on' : ''}" data-set-type="video">▶ Video</button>
-                    <button class="qa-type-chip ${type === 'sidebar' ? 'on' : ''}" data-set-type="sidebar">📰 Sidebar</button>
-                    <button class="qa-type-chip ${c.graphic?.heroLed ? 'on' : ''}" data-toggle-hero-led title="Donate-linked masthead above the client logo — works with either Video or Sidebar below it">🎯 Hero-led</button>
-                  </div>
-                </div>
-                <div class="qa-field qa-half">
-                  <div class="qa-flab"><span class="lab">Default amount</span></div>
-                  <div class="qa-amt-row">
-                    ${[25, 35].map((a) => `<button class="qa-amt-chip ${amount === a ? 'on' : ''}" data-set-amount="${a}">$${a}</button>`).join('')}
-                    <button class="qa-amt-chip custom" id="qa-amount-custom-btn">${![25, 35].includes(amount) ? `$${amount}` : '+'}</button>
-              <button class="qa-amt-chip recur ${recurring ? 'on' : ''}" data-toggle-recurring
-                title="Monthly ask — adds &frequency=monthly to the logo, graphic and footer donate links">${recurring ? '↻ Monthly' : '↻ One-time'}</button>
-                  </div>
+              <div class="qa-field">
+                <div class="qa-flab"><span class="lab">Type</span></div>
+                <div class="qa-amt-row">
+                  <button class="qa-type-chip ${type === 'video' ? 'on' : ''}" data-set-type="video">▶ Video</button>
+                  <button class="qa-type-chip ${type === 'sidebar' ? 'on' : ''}" data-set-type="sidebar">📰 Sidebar</button>
+                  <button class="qa-type-chip ${c.graphic?.heroLed ? 'on' : ''}" data-toggle-hero-led title="CTA-linked masthead above the client logo — works with either Video or Sidebar below it">🎯 Hero-led</button>
                 </div>
               </div>
 
@@ -2116,8 +1681,8 @@ function editorView(c) {
                   const layoutLabel = effective === 'roadblock-16-9' ? 'Roadblock (16:9 video still)' : 'Sidebar (right-floated portrait)';
                   const hasUpload = !!(c.graphic?.ftpUrl && !c.graphic?.isPlaceholder);
                   const ftpPlaceholder = effective === 'roadblock-16-9'
-                    ? 'http://eimagesrv.wpengine.com/email/placeholder_video.png'
-                    : 'http://eimagesrv.wpengine.com/email/placeholder.png';
+                    ? EXAMPLE_VIDEO_GRAPHIC_URL
+                    : EXAMPLE_GRAPHIC_URL;
                   const heroLed = !!c.graphic?.heroLed;
                   const heroOnly = !!c.graphic?.heroOnly;
                   const ftpLabel = heroLed && !heroOnly
@@ -2142,7 +1707,8 @@ function editorView(c) {
                   </div>
                   <div class="qa-field" style="margin-top:10px">
                     <button type="button" class="qa-tbtn primary" id="ed-apply-graphic-btn">Apply graphic to body</button>
-                    <p class="qa-help" style="margin:8px 0 0">Sets image <code>src</code> from FTP URL and fixes the donate <code>href</code> on the graphic (xlink35x etc. from Default Amount). Then Save changes.</p>
+                    <button type="button" class="qa-tbtn" id="ed-use-example-graphic">Use example image</button>
+                    <p class="qa-help" style="margin:8px 0 0">Paste any hosted image URL, or use the public Unsplash example (free to use in demos). Empty field falls back to a generated gray placeholder — not a client CDN.</p>
                   </div>
                   ${heroLed ? `
                   <div class="qa-field" style="margin-top:16px;padding-top:12px;border-top:1px solid rgba(10,39,70,0.1)">
@@ -2208,7 +1774,7 @@ function editorView(c) {
                 </div>
                 <div class="qa-split-cell">
                   <div class="qa-flab"><span class="lab">Signature image URL</span><span class="auto">override for rotating signers</span></div>
-                  <input id="ed-signature-path" class="qa-input mono" value="${escapeAttr(c.base.signatureOverride?.signaturePath || CLIENTS[c.sourceId]?.signaturePath || '')}" placeholder="https://eimagesrv.com/email/hostem/adrienne-sig.png">
+                  <input id="ed-signature-path" class="qa-input mono" value="${escapeAttr(c.base.signatureOverride?.signaturePath || CLIENTS[c.sourceId]?.signaturePath || '')}" placeholder="https://placehold.co/180x60/eeeeee/111111.png?text=sig">
                 </div>
               </div>
 
@@ -2271,14 +1837,14 @@ function editorView(c) {
             <div class="ed-section" style="border-top:0;padding-top:0">
               <div class="ed-section-h"><h3>Live preview</h3><span class="ed-section-tag blue">${state.variantKey}</span></div>
               ${(() => {
-                if (state.variantKey === 'MB') {
+                if (state.variantKey === 'AM') {
                   const opts = [
-                    { id: 'ic',  label: 'IC',  full: 'Independent Citizen' },
-                    { id: 'tld', label: 'TLD', full: 'The Liberty Dispatch' },
+                    { id: 'setlist',  label: 'Setlist',  full: 'The Setlist' },
+                    { id: 'bside', label: 'B-Side',  full: 'B-Side' },
                   ];
                   return `<div class="row" style="gap:5px;flex-wrap:wrap;margin-bottom:8px">
                     <span class="muted" style="font-size:10px;letter-spacing:0.16em;text-transform:uppercase;font-weight:700;margin-right:4px">Preview as</span>
-                    ${opts.map(o => `<button class="qa-amt-chip ${state.previewMbDestId === o.id ? 'on' : ''}" data-set-mb-dest="${o.id}" title="${escapeAttr(o.full)}">${o.label}</button>`).join('')}
+                    ${opts.map(o => `<button class="qa-amt-chip ${state.previewAmDestId === o.id ? 'on' : ''}" data-set-am-dest="${o.id}" title="${escapeAttr(o.full)}">${o.label}</button>`).join('')}
                   </div>`;
                 }
                 if (state.variantKey === '3P') {
@@ -2451,7 +2017,7 @@ function qaBottomBar({ backTab, parkTab = 'campaigns', parkLabel = 'Park', nextT
 }
 
 // Title-preview builder for the QA1 panel — colored client/slug/route/date
-function qaTitlePreview(c, routing = 'MB', iteration = 1) {
+function qaTitlePreview(c, routing = 'AM', iteration = 1) {
   const client = CLIENTS[c.sourceId];
   const clientLabel = client?.shortName || c.sourceId.toUpperCase();
   const slugTitleCase = c.slug.split('-').map((w) => w.charAt(0).toUpperCase() + w.slice(1)).join(' ');
@@ -2546,8 +2112,6 @@ function step2View(c) {
   const isLgOmg = c.sourceId === 'lg_omg';
   const subjects = c.base.subjects || [];
   const selectedSubjectId = c.base.defaultSubjectId || subjects[0]?.id;
-  const amount = c.base.defaultDonationAmount || 35;
-  const recurring = !!c.base.defaultDonationRecurring;
   const type = c.type || 'video';
   const enabledCodes = new Set(c.lpConfig.listCodes || []);
   const youtubeUrl = c.lpConfig.youtubeUrl || '';
@@ -2563,7 +2127,7 @@ function step2View(c) {
         </button>
       `).join('');
 
-  const listChips = ['HF', 'OHF', 'MB'].map((code) => {
+  const listChips = ['HF', 'OHF', 'AM'].map((code) => {
     const ohfDisabled = code === 'OHF' && !isLgOmg;
     const cls = ohfDisabled ? 'disabled' : (enabledCodes.has(code) ? 'on' : '');
     return `<button class="qa-list-chip ${cls}" ${ohfDisabled ? 'disabled' : ''} data-toggle-listcode="${code}">${code}</button>`;
@@ -2591,23 +2155,12 @@ function step2View(c) {
           </div>
         </div>
 
-        <div class="qa-row-split">
-          <div class="qa-field qa-half">
-            <div class="qa-flab"><span class="lab">Amount</span></div>
-            <div class="qa-amt-row">
-              ${[25, 35].map((a) => `<button class="qa-amt-chip ${amount === a ? 'on' : ''}" data-set-amount="${a}">$${a}</button>`).join('')}
-              <button class="qa-amt-chip custom" id="qa-amount-custom-btn">${![25, 35].includes(amount) ? `$${amount}` : '+'}</button>
-              <button class="qa-amt-chip recur ${recurring ? 'on' : ''}" data-toggle-recurring
-                title="Monthly ask — adds &frequency=monthly to the logo, graphic and footer donate links">${recurring ? '↻ Monthly' : '↻ One-time'}</button>
-            </div>
-          </div>
-          <div class="qa-field qa-half">
-            <div class="qa-flab"><span class="lab">Type</span><span class="auto">email + LP</span></div>
-            <div class="qa-amt-row">
-              <button class="qa-type-chip ${type === 'video' ? 'on' : ''}" data-set-type="video">▶ Video</button>
-              <button class="qa-type-chip ${type === 'sidebar' ? 'on' : ''}" data-set-type="sidebar">📰 Sidebar</button>
-              <button class="qa-type-chip ${c.graphic?.heroLed ? 'on' : ''}" data-toggle-hero-led title="Donate-linked masthead above the client logo — works with either Video or Sidebar below it">🎯 Hero-led</button>
-            </div>
+        <div class="qa-field">
+          <div class="qa-flab"><span class="lab">Type</span></div>
+          <div class="qa-amt-row">
+            <button class="qa-type-chip ${type === 'video' ? 'on' : ''}" data-set-type="video">▶ Video</button>
+            <button class="qa-type-chip ${type === 'sidebar' ? 'on' : ''}" data-set-type="sidebar">📰 Sidebar</button>
+            <button class="qa-type-chip ${c.graphic?.heroLed ? 'on' : ''}" data-toggle-hero-led title="CTA-linked masthead above the client logo — works with either Video or Sidebar below it">🎯 Hero-led</button>
           </div>
         </div>
 
@@ -2659,7 +2212,7 @@ function step2View(c) {
           </div>
           <div class="qa-split-cell">
             <div class="qa-flab"><span class="lab">Signature image URL</span><span class="auto">override for rotating signers</span></div>
-            <input id="qa-signature-path" class="qa-input mono" value="${escapeAttr(c.base.signatureOverride?.signaturePath || CLIENTS[c.sourceId]?.signaturePath || '')}" placeholder="https://eimagesrv.com/email/hostem/adrienne-sig.png">
+            <input id="qa-signature-path" class="qa-input mono" value="${escapeAttr(c.base.signatureOverride?.signaturePath || CLIENTS[c.sourceId]?.signaturePath || '')}" placeholder="https://placehold.co/180x60/eeeeee/111111.png?text=sig">
           </div>
         </div>
 
@@ -2707,7 +2260,7 @@ function step2View(c) {
         <div class="qa-field">
           <div class="qa-flab"><span class="lab">Graphic layout</span><span class="auto">${explicit ? 'manual' : 'auto · ' + (isVideo ? 'video' : 'article')}</span></div>
           <div class="qa-amt-row">${chips}</div>
-          <p class="qa-help">Sidebar uses <code>placeholder.png</code> on the right; roadblock uses <code>placeholder_video.png</code> as a 16:9 still up top. Override here if the auto pick is wrong.</p>
+          <p class="qa-help">Empty campaigns use a generated gray still. Paste a public image URL in the editor Graphic panel, or click Use example image.</p>
         </div>`;
         })()}
 
@@ -2821,9 +2374,8 @@ function escapeHtml(s='') {
 function escapeAttr(s='') { return escapeHtml(s).replace(/"/g, '&quot;'); }
 
 function editorReturnContext() {
-  const tab = state.returnTab || 'campaigns';
+  const tab = state.returnTab === 'batch' ? 'campaigns' : (state.returnTab || 'campaigns');
   const labels = {
-    batch: '← Back to Bulk edit',
     campaigns: '← Back to Campaigns',
     home: '← Back to Home',
   };
@@ -2838,24 +2390,63 @@ function openEditor(campaignId, returnTab = 'campaigns') {
   renderApp();
 }
 
+/** Home create (sample or extract) skips QA1 and opens the campaign editor. */
+function landHomeCampaignInEditor(c, { extractSource = 'home-sheet' } = {}) {
+  if (!c.phaseState?.steps?.extract?.done) {
+    markStepDone(c, 'extract', { source: extractSource });
+  }
+  if (!c.phaseState?.steps?.edit_email?.done) {
+    markStepDone(c, 'edit_email', { source: extractSource });
+  }
+  saveCampaign(c);
+  state.newSheetOpen = false;
+  state.newSheetSlug = '';
+  state.newSheetFileName = '';
+  state.newSheetFile = null;
+  state.newSheetProcessing = false;
+  state.newSheetProcessingStage = '';
+  openEditor(c.id, 'home');
+}
+
 function wire() {
   document.querySelectorAll('[data-tab]').forEach((el)=>el.onclick=()=>{ state.tab = el.dataset.tab; renderApp(); });
 
-  // LP tab — probe the LP server's /health endpoint on mount. Cross-origin
-  // iframes can't report load failures, so the fallback overlay is shown via
-  // a JS check instead. The probe is fast (no body, just status) and only
-  // runs while the LP tab is active.
   if (state.tab === 'lp') {
-    const fallback = document.getElementById('lp-iframe-fallback');
-    const iframe = document.getElementById('lp-iframe');
-    if (fallback && iframe) {
-      fetch('http://localhost:3847/health', { mode: 'cors' })
-        .then((r) => { if (!r.ok) throw new Error('not ok'); })
-        .then(() => { fallback.style.display = 'none'; iframe.style.opacity = '1'; })
-        .catch(() => { fallback.style.display = 'flex'; iframe.style.opacity = '0.15'; });
-    }
+    const lpCampaign = document.getElementById('lp-campaign');
+    if (lpCampaign) lpCampaign.onchange = () => {
+      state.activeCampaignId = lpCampaign.value;
+      store.meta.set('activeCampaignId', lpCampaign.value);
+      renderApp();
+    };
+    const persistLp = ({ snapTop = false } = {}) => {
+      const c = activeCampaign();
+      if (!c) return;
+      commitLpFields(c);
+      quickSave(c);
+      refreshLpPreview(c, { snapTop });
+    };
+    ['lp-headline', 'lp-subhead', 'lp-copy', 'lp-cta-label', 'lp-cta-url'].forEach((id) => {
+      const el = document.getElementById(id);
+      if (!el) return;
+      el.addEventListener('input', () => persistLp({ snapTop: id === 'lp-copy' }));
+    });
+    const lpExport = document.getElementById('lp-export-btn');
+    if (lpExport) lpExport.onclick = () => {
+      const c = activeCampaign();
+      if (!c) return;
+      commitLpFields(c);
+      saveCampaign(c);
+      const html = renderLandingPageHtml(lpDraftFromCampaign(c));
+      const blob = new Blob([html], { type: 'text/html;charset=utf-8' });
+      const a = document.createElement('a');
+      a.href = URL.createObjectURL(blob);
+      a.download = `${c.sourceId}-${c.slug}-lp.html`;
+      a.click();
+      setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+    };
   }
-  document.querySelectorAll('.open-c').forEach((el)=>el.onclick=()=> openEditor(el.dataset.id, 'campaigns'));
+
+  document.querySelectorAll('.open-c').forEach((el)=>el.onclick=()=> openEditor(el.dataset.id, el.dataset.returnTab || 'campaigns'));
 
   document.querySelectorAll('[data-action]').forEach((el) => {
     el.onclick = (ev) => {
@@ -2867,10 +2458,6 @@ function wire() {
         state.newSheetFileName = '';
         state.newSheetFile = null;
         renderApp();
-      } else if (action === 'batch-word-docs') {
-        state.tab = 'batch';
-        renderApp();
-        setTimeout(() => document.getElementById('batch-import-btn')?.click(), 50);
       } else if (action === 'close-sheet') {
         state.newSheetOpen = false;
         state.newSheetSlug = '';
@@ -2889,12 +2476,28 @@ function wire() {
 
   // Quick-action tiles on Home — open the campaign picker so the user
   // chooses WHICH campaign to edit/run/caption/push. (Old behavior was to
-  // jump straight to the top recent — too implicit.)
+  // jump straight to the top recent — too implicit.) Plan Graphics is the
+  // exception: if an AM campaign is already selected, go straight to the
+  // editor with Graphic Captions open.
   document.querySelectorAll('[data-tile]').forEach((el) => {
     el.onclick = (ev) => {
       ev.stopPropagation();
       const tile = el.dataset.tile;
       if (!TILE_DESTINATIONS[tile]) return;
+      if (tile === 'gfx') {
+        if (listHouseCampaigns().length === 0) {
+          alert('No campaigns yet — start one from Home first.');
+          return;
+        }
+        const selected = selectedHouseCampaignId();
+        if (selected) {
+          openEditorWithCaption(selected);
+          return;
+        }
+        state.pickCampaignFor = 'gfx';
+        renderApp();
+        return;
+      }
       // No campaigns at all → tell the user, don't open an empty picker
       if (store.count() === 0) {
         alert('No campaigns yet — start one from Home first.');
@@ -2920,10 +2523,18 @@ function wire() {
       const tile = state.pickCampaignFor;
       const dest = TILE_DESTINATIONS[tile];
       if (!id || !dest) { state.pickCampaignFor = null; renderApp(); return; }
+      state.pickCampaignFor = null;
+      if (tile === 'gfx' || dest.assist === 'caption') {
+        openEditorWithCaption(id);
+        return;
+      }
+      if (dest.tab === 'editor') {
+        openEditor(id, 'home');
+        return;
+      }
       state.activeCampaignId = id;
       store.meta.set('activeCampaignId', id);
       state.tab = dest.tab;
-      state.pickCampaignFor = null;
       renderApp();
     };
   });
@@ -2968,6 +2579,16 @@ function wire() {
     renderApp();
   };
 
+  const sheetSample = document.getElementById('sheet-sample-btn');
+  if (sheetSample) sheetSample.onclick = () => {
+    const sourceId = state.newSheetClient || 'mira';
+    const typedSlug = normalizeTypedSlug(state.newSheetSlug);
+    const c = buildSampleCampaignForClient(sourceId, { slug: typedSlug || undefined });
+    c.id = generateUniqueCampaignId(c.slug, new Set(store.list().map((x) => x.id)));
+    c.lpConfig.listCodes = getAvailableListCodes(sourceId);
+    landHomeCampaignInEditor(c, { extractSource: 'sample-doc' });
+  };
+
   // Sheet — process document
   const sheetProcess = document.getElementById('sheet-process-btn');
   if (sheetProcess) sheetProcess.onclick = async () => {
@@ -2978,7 +2599,7 @@ function wire() {
     const slug = typedSlug
       || slugFromFilename(file0?.name)
       || `campaign-${Date.now().toString(36)}`;
-    const sourceId = state.newSheetClient || 'omg';
+    const sourceId = state.newSheetClient || 'mira';
 
     // Flip into the loading view IMMEDIATELY so the user sees something is happening.
     // (Sheet body re-renders to a spinner card below; renderApp() blows away the
@@ -2999,7 +2620,7 @@ function wire() {
     c.id = generateUniqueCampaignId(slug, new Set(store.list().map((x) => x.id)));
     c.lpConfig.listCodes = getAvailableListCodes(sourceId);
     ensureVariant(c, 'HF');
-    ensureVariant(c, 'MB');
+    ensureVariant(c, 'AM');
     if (sourceId === 'lg_omg') ensureVariant(c, 'OHF');
 
     // Optional doc → Claude extract (read from state — re-renders clear file inputs)
@@ -3025,24 +2646,17 @@ function wire() {
           console.info('[extract sanitize]', summarizeLinkReport(report));
         }
         markStepDone(c, 'extract', { source: 'home-sheet' });
+        markStepDone(c, 'edit_email', { source: 'home-sheet' });
       } catch (error) {
         // Drop the loading state so the user sees the alert against the form
         state.newSheetProcessing = false;
         state.newSheetProcessingStage = '';
         renderApp();
-        alert(error.message || 'Extraction failed — campaign was created but without extracted fields. You can re-upload from QA1.');
+        alert(error.message || 'Extraction failed — campaign was created but without extracted fields. You can re-upload from the editor.');
       }
     }
 
-    saveCampaign(c);
-    state.newSheetOpen = false;
-    state.newSheetSlug = '';
-    state.newSheetFileName = '';
-    state.newSheetFile = null;
-    state.newSheetProcessing = false;
-    state.newSheetProcessingStage = '';
-    state.tab = 'step2'; // QA1 is the next step
-    renderApp();
+    landHomeCampaignInEditor(c, { extractSource: 'home-sheet' });
   };
 
   document.querySelectorAll('.campaign-filter').forEach((el) => {
@@ -3059,6 +2673,24 @@ function wire() {
       else state.campaignSelectedIds.delete(el.dataset.campaignSelect);
       if (state.campaignSelectedIds.size === 0) state.campaignSelectedIds = null;
       scheduleBatchPersist(state);
+      renderApp();
+    };
+  });
+  document.querySelectorAll('[data-campaign-complete]').forEach((el) => {
+    el.onclick = () => {
+      const c = store.get(el.dataset.campaignComplete);
+      if (!c) return;
+      c.completedAt = c.completedAt ? null : new Date().toISOString();
+      store.save(c);
+      renderApp();
+    };
+  });
+  document.querySelectorAll('[data-track-code]').forEach((el) => {
+    el.onclick = () => {
+      const c = store.get(el.dataset.trackId);
+      if (!c || c.completedAt) return;
+      toggleWrittenFor(c, el.dataset.trackCode);
+      store.save(c);
       renderApp();
     };
   });
@@ -3079,12 +2711,7 @@ function wire() {
   });
   const campaignsSelectAll = document.getElementById('campaigns-select-all');
   if (campaignsSelectAll) campaignsSelectAll.onchange = () => {
-    const visible = store.list().filter((c) => {
-      if (state.campaignFilter === 'inflight') return !c.phaseState?.approvalReceivedAt;
-      if (state.campaignFilter === 'threep') return !!c.phaseState?.approvalReceivedAt && !c.threeP?.sentAt;
-      if (state.campaignFilter === 'done') return !!c.phaseState?.approvalReceivedAt && !!c.threeP?.sentAt;
-      return true;
-    });
+    const visible = listHouseCampaigns().filter((c) => campaignMatchesFilter(c, state.campaignFilter));
     if (campaignsSelectAll.checked) {
       state.campaignSelectedIds = new Set(visible.map((c) => c.id));
     } else {
@@ -3093,37 +2720,173 @@ function wire() {
     scheduleBatchPersist(state);
     renderApp();
   };
-  const campaignsBulkEdit = document.getElementById('campaigns-bulk-edit-btn');
-  if (campaignsBulkEdit) campaignsBulkEdit.onclick = () => {
-    if (!state.campaignSelectedIds?.size) return;
-    state.batchSelectedIds = new Set(state.campaignSelectedIds);
-    persistBatchState(state);
-    state.tab = 'batch';
+  function setRegistryDetail(next) {
+    state.regOnboard = false;
+    state.regAddCode = false;
+    state.registryDetail = next;
+    try {
+      if (next) sessionStorage.setItem('aftertone.registryDetail', JSON.stringify(next));
+      else sessionStorage.removeItem('aftertone.registryDetail');
+    } catch { /* ignore */ }
     renderApp();
-  };
-
-  document.querySelectorAll('.clients-subtab').forEach((el) => {
-    el.onclick = () => {
-      state.clientsSubtab = el.dataset.st;
-      renderApp();
-    };
-  });
-
-  // Registry — click a client row to flip into the (legacy) config view
-  // for that client. Click a list row similarly. Lightweight for now —
-  // we can deepen these into per-client/per-list config sheets later.
+  }
   document.querySelectorAll('.reg-row[data-client-id]').forEach((el) => {
-    el.onclick = () => { state.registryDetail = { type: 'client', id: el.dataset.clientId }; renderApp(); };
+    el.onclick = () => setRegistryDetail({ type: 'client', id: el.dataset.clientId });
   });
   document.querySelectorAll('.reg-row[data-list-id]').forEach((el) => {
-    el.onclick = () => { state.registryDetail = { type: 'list', id: el.dataset.listId }; renderApp(); };
+    el.onclick = () => setRegistryDetail({ type: 'list', id: el.dataset.listId });
   });
-  const regDetailBack = document.getElementById('reg-detail-back');
-  if (regDetailBack) regDetailBack.onclick = () => { state.registryDetail = null; renderApp(); };
+  document.querySelectorAll('.reg-row[data-code]').forEach((el) => {
+    el.onclick = () => setRegistryDetail({ type: 'code', id: el.dataset.code });
+  });
   const onboardBtn = document.getElementById('reg-onboard-btn');
   if (onboardBtn) onboardBtn.onclick = () => {
-    alert('Onboarding flow is coming soon. For now, add a new client by editing src/hub/clients.js and reloading the app.');
+    state.regOnboard = true;
+    state.regAddCode = false;
+    state.registryDetail = null;
+    try { sessionStorage.removeItem('aftertone.registryDetail'); } catch { /* ignore */ }
+    renderApp();
   };
+  const addCodeBtn = document.getElementById('reg-add-code-btn');
+  if (addCodeBtn) addCodeBtn.onclick = () => {
+    state.regAddCode = true;
+    state.regOnboard = false;
+    state.registryDetail = null;
+    try { sessionStorage.removeItem('aftertone.registryDetail'); } catch { /* ignore */ }
+    renderApp();
+  };
+  const codeCancel = document.getElementById('reg-code-cancel');
+  if (codeCancel) codeCancel.onclick = () => { state.regAddCode = false; renderApp(); };
+  const onboardCancel = document.getElementById('reg-onboard-cancel');
+  if (onboardCancel) onboardCancel.onclick = () => { state.regOnboard = false; renderApp(); };
+  const onboardSave = document.getElementById('reg-onboard-save');
+  const newColor = document.getElementById('reg-new-color');
+  const newHex = document.getElementById('reg-new-color-hex');
+  if (newColor && newHex) {
+    newColor.oninput = () => { newHex.value = normalizeHexColor(newColor.value, '#2a8fdc'); };
+    newHex.oninput = () => {
+      const raw = newHex.value.trim();
+      if (/^#?[0-9a-fA-F]{6}$/.test(raw)) newColor.value = normalizeHexColor(raw, '#2a8fdc');
+    };
+    newHex.onblur = () => {
+      const raw = newHex.value.trim();
+      if (/^#?[0-9a-fA-F]{3}$/.test(raw) || /^#?[0-9a-fA-F]{6}$/.test(raw)) {
+        newColor.value = normalizeHexColor(raw, '#2a8fdc');
+        newHex.value = newColor.value;
+      }
+    };
+  }
+  if (onboardSave) onboardSave.onclick = () => {
+    const displayName = (document.getElementById('reg-new-name')?.value || '').trim();
+    if (!displayName) { alert('Name is required.'); return; }
+    let id = displayName.toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_|_$/g, '').slice(0, 24) || 'artist';
+    if (CLIENTS[id]) {
+      let n = 2;
+      while (CLIENTS[`${id}_${n}`]) n += 1;
+      id = `${id}_${n}`;
+    }
+    const shortName = ((document.getElementById('reg-new-short')?.value || '').trim() || displayName.slice(0, 4)).toUpperCase();
+    const rec = createArtistRecord({
+      id,
+      displayName,
+      shortName,
+      brandColor: normalizeHexColor(
+        document.getElementById('reg-new-color')?.value
+          || document.getElementById('reg-new-color-hex')?.value
+          || '#2a8fdc',
+        '#2a8fdc',
+      ),
+      senderName: displayName,
+      signoffGreeting: 'Talk soon',
+      addressLine1: (document.getElementById('reg-new-addr1')?.value || '').trim() || 'PO Box 2046',
+      addressLine2: (document.getElementById('reg-new-addr2')?.value || '').trim(),
+      city: (document.getElementById('reg-new-city')?.value || '').trim(),
+    });
+    rec.city = rec.city || (document.getElementById('reg-new-city')?.value || '').trim();
+    rec.url = rec.url || defaultClientUrl(id, rec.domain);
+    CLIENTS[id] = rec;
+    store.meta.set('extraClients', [...(store.meta.get('extraClients') || []), rec]);
+    setRegistryDetail({ type: 'client', id });
+  };
+
+  const bindLive = (id, apply) => {
+    const el = document.getElementById(id);
+    if (!el) return;
+    el.oninput = () => {
+      apply(el.value);
+      refreshRegistryPreview();
+    };
+  };
+  if (state.registryDetail?.type === 'client' && CLIENTS[state.registryDetail.id]) {
+    const cid = state.registryDetail.id;
+    bindLive('reg-display', (v) => {
+      persistClientPatch(cid, { displayName: v });
+      const row = document.querySelector(`.reg-row[data-client-id="${CSS.escape(cid)}"] .reg-row-name`);
+      if (row) row.textContent = v;
+      const head = document.querySelector('.reg-edit-head strong');
+      if (head) head.textContent = v;
+    });
+    bindLive('reg-short', (v) => {
+      persistClientPatch(cid, { shortName: v });
+      const shown = (v || cid).toUpperCase();
+      const pill = document.querySelector(`.reg-row[data-client-id="${CSS.escape(cid)}"] .reg-code-pill`);
+      if (pill) pill.textContent = shown;
+      const headPill = document.querySelector('.reg-edit-head .reg-code-pill');
+      if (headPill) headPill.textContent = shown;
+    });
+    bindLive('reg-sender', (v) => persistClientPatch(cid, { senderName: v }));
+    bindLive('reg-signoff', (v) => persistClientPatch(cid, { signoffGreeting: v }));
+    bindLive('reg-addr1', (v) => persistClientPatch(cid, { addressLine1: v }));
+    bindLive('reg-addr2', (v) => persistClientPatch(cid, { addressLine2: v }));
+    bindLive('reg-city', (v) => persistClientPatch(cid, { city: v }));
+    bindLive('reg-url', (v) => persistClientPatch(cid, { url: v }));
+    const applyBrandColor = (v) => {
+      const hex = normalizeHexColor(v, CLIENTS[cid]?.brandColor || '#6b4e9b');
+      persistClientPatch(cid, { brandColor: hex });
+      const picker = document.getElementById('reg-color');
+      const hexField = document.getElementById('reg-color-hex');
+      if (picker) picker.value = hex;
+      if (hexField && document.activeElement !== hexField) hexField.value = hex;
+      document.querySelectorAll(`.reg-row[data-client-id="${CSS.escape(cid)}"] .reg-code-pill, .reg-edit-head .reg-code-pill`).forEach((p) => {
+        p.style.background = hex;
+      });
+    };
+    bindLive('reg-color', applyBrandColor);
+    const hexEl = document.getElementById('reg-color-hex');
+    if (hexEl) {
+      const commitHex = (raw, allowShort) => {
+        const t = raw.trim();
+        const ok = allowShort
+          ? /^#?[0-9a-fA-F]{3}$/.test(t) || /^#?[0-9a-fA-F]{6}$/.test(t)
+          : /^#?[0-9a-fA-F]{6}$/.test(t);
+        if (ok) applyBrandColor(t);
+      };
+      hexEl.oninput = () => {
+        commitHex(hexEl.value, false);
+        refreshRegistryPreview();
+      };
+      hexEl.onblur = () => commitHex(hexEl.value, true);
+    }
+  }
+  if (state.registryDetail?.type === 'list' && LISTS[state.registryDetail.id]) {
+    const lid = state.registryDetail.id;
+    bindLive('reg-list-name', (v) => {
+      persistListPatch(lid, { displayName: v });
+      const row = document.querySelector(`.reg-row[data-list-id="${CSS.escape(lid)}"] .reg-row-name`);
+      if (row) row.textContent = v;
+      const head = document.querySelector('.reg-edit-head strong');
+      if (head) head.textContent = v;
+    });
+    bindLive('reg-list-code', (v) => {
+      persistListPatch(lid, { shortCode: v });
+      const shown = (v || lid).toUpperCase();
+      const pill = document.querySelector(`.reg-row[data-list-id="${CSS.escape(lid)}"] .reg-code-pill`);
+      if (pill) pill.textContent = shown;
+      const headPill = document.querySelector('.reg-edit-head .reg-code-pill');
+      if (headPill) headPill.textContent = shown;
+    });
+    bindLive('reg-list-footer', (v) => persistListPatch(lid, { addressFooter: v }));
+  }
 
   // ── 3P vendor code registry — add / rename / delete / reset ───────────
   function afterCodesChanged(codes) {
@@ -3140,26 +2903,28 @@ function wire() {
     const cur = activeThreePCodes();
     if (cur.includes(code)) { alert(`${code} is already in the list.`); return; }
     afterCodesChanged(setThreePCodes([...cur, code]));
+    setRegistryDetail({ type: 'code', id: code });
   };
-  document.querySelectorAll('[data-vc-edit]').forEach((el) => {
-    el.onclick = () => {
-      const i = Number(el.dataset.vcEdit);
+  if (state.registryDetail?.type === 'code') {
+    const oldCode = state.registryDetail.id;
+    const codeInput = document.getElementById('reg-code');
+    if (codeInput) codeInput.oninput = () => refreshRegistryPreview();
+    if (codeInput) codeInput.onchange = () => {
+      const next = normalizeThreePCode(codeInput.value);
       const cur = activeThreePCodes();
-      const next = normalizeThreePCode(prompt('Rename vendor code:', cur[i] || '') || '');
-      if (!next || next === cur[i]) return;
-      if (cur.includes(next)) { alert(`${next} already exists.`); return; }
-      const copy = [...cur]; copy[i] = next;
-      afterCodesChanged(setThreePCodes(copy));
+      if (!next || next === oldCode) return;
+      if (cur.includes(next)) { alert(`${next} already exists.`); codeInput.value = oldCode; return; }
+      afterCodesChanged(setThreePCodes(cur.map((c) => (c === oldCode ? next : c))));
+      setRegistryDetail({ type: 'code', id: next });
     };
-  });
-  document.querySelectorAll('[data-vc-del]').forEach((el) => {
-    el.onclick = () => {
-      const i = Number(el.dataset.vcDel);
+    const codeDel = document.getElementById('reg-code-del');
+    if (codeDel) codeDel.onclick = () => {
       const cur = activeThreePCodes();
-      if (!confirm(`Delete vendor code "${cur[i]}"? It won't be offered for 3P export anymore.`)) return;
-      afterCodesChanged(setThreePCodes(cur.filter((_, idx) => idx !== i)));
+      if (!confirm(`Delete vendor code "${oldCode}"? It won't be offered for 3P export anymore.`)) return;
+      afterCodesChanged(setThreePCodes(cur.filter((c) => c !== oldCode)));
+      setRegistryDetail(null);
     };
-  });
+  }
   const vcResetBtn = document.getElementById('vc-reset-btn');
   if (vcResetBtn) vcResetBtn.onclick = () => {
     if (!confirm('Reset vendor codes to the built-in defaults?')) return;
@@ -3167,431 +2932,20 @@ function wire() {
     afterCodesChanged(activeThreePCodes());
   };
 
-  // ─── Rentals batch upload + Donor Bureau mass import ─────────────────
-  // Persist rentals + draft on every mutation. (legacy add-rental-btn UI gone)
-  function persistRentals() {
-    store.meta.set('rentalsV2', state.rentals);
-    store.meta.set('rentalDraft', state.rentalDraft);
-  }
-  function setRentalLog(msg) { state.rentalLog = msg || ''; }
-
-  // List toggles (IC / TLD)
-  document.querySelectorAll('[data-toggle-rental-list]').forEach((el) => {
-    el.onclick = (ev) => {
-      ev.stopPropagation();
-      const id = el.dataset.toggleRentalList;
-      const lists = state.rentalDraft.lists || [];
-      state.rentalDraft.lists = lists.includes(id) ? lists.filter((x) => x !== id) : [...lists, id];
-      persistRentals();
-      renderApp();
-    };
-  });
-
-  // Vendor source (donorbureau / olympic)
-  document.querySelectorAll('[data-set-rental-vendor]').forEach((el) => {
-    el.onclick = (ev) => {
-      ev.stopPropagation();
-      state.rentalDraft.vendor = el.dataset.setRentalVendor;
-      persistRentals();
-      renderApp();
-    };
-  });
-
-  // Donor Bureau paste textarea — keep state in sync as user types
-  const rentalPaste = document.getElementById('rental-paste');
-  if (rentalPaste) rentalPaste.oninput = () => { state.rentalDraft.donorBureauPaste = rentalPaste.value; };
-
-  // Donor Bureau "Parse paste & apply to all uploads"
-  const rentalParseBtn = document.getElementById('rental-parse-btn');
-  if (rentalParseBtn) rentalParseBtn.onclick = () => {
-    const text = (rentalPaste?.value || state.rentalDraft.donorBureauPaste || '').trim();
-    if (!text) { alert('Paste the rental page content first.'); return; }
-    state.rentalDraft.donorBureauPaste = text;
-    const parsed = parseDonorBureauPaste(text);
-    let appliedTo = 0;
-    for (const r of state.rentals) {
-      applyParseToRental(r, parsed);
-      appliedTo++;
-    }
-    persistRentals();
-    if (parsed.errors.length) {
-      setRentalLog(`Parsed with warnings: ${parsed.errors.join(', ')} · applied to ${appliedTo} rental(s)`);
-    } else {
-      setRentalLog(`Parsed: ${parsed.clientName} / ${parsed.subject} · applied to ${appliedTo} rental(s)`);
-    }
-    renderApp();
-  };
-
-  // Olympic Media field bindings (capture on every keystroke)
-  ['sponsor', 'creativeId', 'subject', 'fromAlias', 'landing', 'preview'].forEach((k) => {
-    const el = document.getElementById(`rental-olympic-${k.toLowerCase()}`);
-    if (el) el.oninput = () => {
-      state.rentalDraft.olympic = state.rentalDraft.olympic || {};
-      state.rentalDraft.olympic[k] = el.value;
-      // No re-render needed — saved on Apply
-    };
-  });
-
-  // Olympic Media "Apply to all uploads"
-  const rentalOlympicApplyBtn = document.getElementById('rental-olympic-apply-btn');
-  if (rentalOlympicApplyBtn) rentalOlympicApplyBtn.onclick = () => {
-    const o = state.rentalDraft.olympic || {};
-    const sponsor = (o.sponsor || '').trim();
-    const subject = (o.subject || '').trim();
-    if (!sponsor || !subject) { alert('Sponsor name and subject line are required.'); return; }
-    const landing = (o.landing || '').trim();
-    const olympicParse = {
-      clientName: sponsor,
-      creativeId: (o.creativeId || '').trim() || null,
-      subject,
-      preheader: (o.preview || '').trim(),
-      fromAlias: (o.fromAlias || '').trim() || null,
-      testSendStatus: null,
-      landingPage: landing || null,
-      htmlFilename: null,
-      messageType: 'Email',
-      errors: [],
-    };
-    let appliedTo = 0;
-    for (const r of state.rentals) {
-      applyParseToRental(r, olympicParse);
-      r.vendor = 'olympic';
-      appliedTo++;
-    }
-    persistRentals();
-    setRentalLog(`Olympic fields applied to ${appliedTo} rental(s)`);
-    renderApp();
-  };
-
-  // Multi-file upload — each .html becomes its own rental row
-  async function ingestRentalFiles(files) {
-    const list = Array.from(files || []).filter((f) => /\.(html?)$/i.test(f.name));
-    if (list.length === 0) { setRentalLog('No .html files found in that selection.'); renderApp(); return; }
-    setRentalLog(`Reading ${list.length} file(s)…`);
-    state.rentalBusy = true;
-    renderApp();
-    for (const f of list) {
-      try {
-        const html = await f.text();
-        const rental = createRentalFromFile(f, html, {
-          lists: state.rentalDraft.lists.slice(),
-          vendor: state.rentalDraft.vendor,
-        });
-        // Auto-apply existing parse if user already pasted Donor Bureau details
-        if (state.rentalDraft.vendor === 'donorbureau' && state.rentalDraft.donorBureauPaste) {
-          const parsed = parseDonorBureauPaste(state.rentalDraft.donorBureauPaste);
-          if (parsed.clientName) applyParseToRental(rental, parsed);
-        }
-        state.rentals.push(rental);
-      } catch (err) {
-        console.error('[rental] failed to read', f.name, err);
-      }
-    }
-    state.rentalBusy = false;
-    persistRentals();
-    setRentalLog(`Loaded ${list.length} file(s) — total batch: ${state.rentals.length}`);
-    renderApp();
-  }
-  const rentalFilesInput = document.getElementById('rental-files-input');
-  if (rentalFilesInput) rentalFilesInput.onchange = async () => {
-    // FileList is live. Snapshot it before clearing the input or the selected
-    // files disappear before ingestRentalFiles() gets a chance to read them.
-    const files = Array.from(rentalFilesInput.files || []);
-    rentalFilesInput.value = '';
-    await ingestRentalFiles(files);
-  };
-  const rentalFolderBtn = document.getElementById('rental-folder-btn');
-  const rentalFolderInput = document.getElementById('rental-folder-input');
-  if (rentalFolderBtn && rentalFolderInput) {
-    rentalFolderBtn.onclick = () => rentalFolderInput.click();
-    rentalFolderInput.onchange = async () => {
-      // As above, preserve the files before resetting the live input value.
-      const files = Array.from(rentalFolderInput.files || []);
-      rentalFolderInput.value = '';
-      await ingestRentalFiles(files);
-    };
-  }
-
-  // Per-row field edits — `data-rental-field="<id>|<field>"`
-  document.querySelectorAll('[data-rental-field]').forEach((el) => {
-    el.oninput = () => {
-      const [id, field] = el.dataset.rentalField.split('|');
-      const r = state.rentals.find((x) => x.id === id);
-      if (!r) return;
-      r.formData = r.formData || {};
-      r.formData[field] = el.value;
-      persistRentals();
-      // Don't re-render on every keystroke
-    };
-  });
-
-  // Per-row remove
-  document.querySelectorAll('[data-rental-remove]').forEach((el) => {
-    el.onclick = () => {
-      const id = el.dataset.rentalRemove;
-      state.rentals = state.rentals.filter((r) => r.id !== id);
-      if (state.rentalPreviewId === id) state.rentalPreviewId = null;
-      persistRentals();
-      renderApp();
-    };
-  });
-
-  // Per-row preview toggle — expands an inline iframe for IC/TLD wrap
-  document.querySelectorAll('[data-rental-preview]').forEach((el) => {
-    el.onclick = () => {
-      const id = el.dataset.rentalPreview;
-      state.rentalPreviewId = state.rentalPreviewId === id ? null : id;
-      renderApp();
-    };
-  });
-
-  // Clear all
-  const rentalClearBtn = document.getElementById('rental-clear-btn');
-  if (rentalClearBtn) rentalClearBtn.onclick = () => {
-    if (state.rentals.length === 0) return;
-    if (!confirm(`Remove all ${state.rentals.length} rentals from the batch?`)) return;
-    state.rentals = [];
-    persistRentals();
-    renderApp();
-  };
-
-  // Push: dry-run validates only; live POSTs each (rental × selected list)
-  // straight to LiberSend as a Sendy DRAFT (never sends) — same path as the
-  // canonical campaign Editor's Sendy Poster (src/hub/sendy.js), not the
-  // legacy /api/push-sendy server stub (which only fires when local .env
-  // has SENDY_API_URL/KEY, which this app doesn't carry).
-  async function pushAllRentals(forceDryRun) {
-    const lists = (state.rentalDraft.lists || []).slice();
-    if (!state.rentals.length || !lists.length) return;
-    const fallbackNotices = [];
-    for (const r of state.rentals) {
-      for (const listKey of lists) {
-        const field = listKey === 'ic' ? 'subjectIc' : 'subjectTld';
-        if (!String(r.formData?.[field] || '').trim() && subjectForRentalList(r, listKey)) {
-          fallbackNotices.push(`${r.fileName}: ${listKey.toUpperCase()} will use the other list's subject`);
-        }
-      }
-    }
-    if (fallbackNotices.length) alert(`Subject fallback warning:\n\n${fallbackNotices.join('\n')}`);
-    let pushed = 0, errors = 0;
-    setRentalLog(`${forceDryRun ? 'Dry-' : 'Live '}pushing ${state.rentals.length} rental(s) × ${lists.length} list(s)…`);
-    state.rentalBusy = true;
-    renderApp();
-    for (const r of state.rentals) {
-      const errs = validateRentalForPush(r);
-      if (errs.length) { r.pushStatus = { ...(r.pushStatus || {}), error: 'missing: ' + errs.join(', ') }; errors++; continue; }
-      for (const listKey of lists) {
-        const wrapped = wrapSponsoredRentalForList(r, listKey);
-        const slug = listKey === 'tld' ? 'the-liberty-dispatch' : 'independent-citizen';
-        const listSubject = subjectForRentalList(r, listKey);
-        if (!listSubject) {
-          r.pushStatus = { ...(r.pushStatus || {}), [listKey]: 'error' };
-          errors++;
-          continue;
-        }
-        try {
-          const payload = buildSendyDraftPayload({
-            slug,
-            title: r.formData.campaignTitle,
-            subject: listSubject,
-            html: wrapped,
-            fromName: r.formData.fromAlias || r.formData.clientName,
-          });
-          if (forceDryRun) {
-            // Payload built + validated without hitting the network.
-            r.pushStatus = { ...(r.pushStatus || {}), [listKey]: 'success' };
-            pushed++;
-            continue;
-          }
-          const resp = await fetch(SENDY_ENDPOINT, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8' },
-            body: payload,
-            mode: 'cors',
-          });
-          const text = await resp.text();
-          const ctype = resp.headers.get('Content-Type') || '';
-          if (!resp.ok) throw new Error(text || `Sendy error ${resp.status}`);
-          if (ctype.includes('application/json')) {
-            let data;
-            try { data = JSON.parse(text); } catch { throw new Error('Invalid JSON from Sendy'); }
-            if (data && data.success === false) throw new Error(data.message || 'Sendy reported an error');
-          } else if (!/campaign created|success/i.test(text)) {
-            throw new Error(text.trim() || 'Unexpected Sendy response');
-          }
-          r.pushStatus = { ...(r.pushStatus || {}), [listKey]: 'success' };
-          pushed++;
-        } catch (err) {
-          if (err && err.message === 'Failed to fetch') {
-            // Sendy usually creates the draft anyway; the browser just can't
-            // read the CORS response — flag for manual verification.
-            r.pushStatus = { ...(r.pushStatus || {}), [listKey]: 'success' };
-            pushed++;
-            continue;
-          }
-          console.error('[rental push]', r.fileName, listKey, err);
-          r.pushStatus = { ...(r.pushStatus || {}), [listKey]: 'error' };
-          errors++;
-        }
-      }
-    }
-    state.rentalBusy = false;
-    persistRentals();
-    setRentalLog(`Push complete · ${pushed} ok · ${errors} error(s)`);
-    renderApp();
-  }
-  const rentalDryPushBtn = document.getElementById('rental-dry-push-btn');
-  if (rentalDryPushBtn) rentalDryPushBtn.onclick = () => pushAllRentals(true);
-  const rentalLivePushBtn = document.getElementById('rental-live-push-btn');
-  if (rentalLivePushBtn) rentalLivePushBtn.onclick = () => {
-    if (!confirm('Live push will send through Sendy if credentials are configured. Proceed?')) return;
-    pushAllRentals(false);
-  };
-
-  // Export all wrapped HTML — concatenate IC + TLD wraps as a download per rental.
-  // Without JSZip we just download a single combined .html that lists each
-  // rental's wrapped output one after another in <details> sections.
-  const rentalExportZipBtn = document.getElementById('rental-export-zip-btn');
-  if (rentalExportZipBtn) rentalExportZipBtn.onclick = () => {
-    if (!state.rentals.length) return;
-    const lists = state.rentalDraft.lists || [];
-    const parts = [];
-    parts.push('<!doctype html><html><head><meta charset="utf-8"><title>Rentals batch export</title>' +
-      '<style>body{font-family:Arial,sans-serif;margin:0;padding:20px;background:#f4f4f4;}' +
-      'details{margin:12px 0;background:#fff;border:1px solid #ddd;border-radius:8px;padding:12px;}' +
-      'summary{font-weight:700;cursor:pointer;}h1{font-size:18px;margin-top:0;}' +
-      'iframe{width:100%;height:600px;border:1px solid #ccc;border-radius:6px;margin-top:8px;background:#fff;}</style></head><body>');
-    parts.push(`<h1>Rentals batch · ${state.rentals.length} file(s) × ${lists.length} list(s)</h1>`);
-    for (const r of state.rentals) {
-      for (const listKey of lists) {
-        const wrapped = wrapSponsoredRentalForList(r, listKey);
-        const safeId = `rental-${r.id}-${listKey}`;
-        parts.push(`<details><summary>${escapeHtml(r.fileName)} → ${listKey.toUpperCase()}</summary>` +
-          `<p style="font-size:11px;color:#666;font-family:monospace;">campaign: ${escapeHtml(r.formData.campaignTitle || '')} · subject: ${escapeHtml(subjectForRentalList(r, listKey))} · from: ${escapeHtml(r.formData.fromAlias || '')}</p>` +
-          `<iframe id="${safeId}" srcdoc="${escapeAttr(wrapped)}"></iframe></details>`);
-      }
-    }
-    parts.push('</body></html>');
-    const blob = new Blob([parts.join('')], { type: 'text/html' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url; a.download = `rentals-batch-${new Date().toISOString().slice(0, 10)}.html`;
-    document.body.appendChild(a); a.click(); document.body.removeChild(a);
-    setTimeout(() => URL.revokeObjectURL(url), 1000);
-    setRentalLog(`Exported ${state.rentals.length * lists.length} wrapped emails as a single batch HTML.`);
-    renderApp();
-  };
-
-  // ── Tools tab — MB → 3P converter ─────────────────────────────────────
-  const threePInputEl = document.getElementById('three-p-input');
-  if (threePInputEl) threePInputEl.oninput = () => {
-    state.threePInput = threePInputEl.value;
-    store.meta.set('threePInput', state.threePInput);
-    // Don't re-render on every keystroke — character count is read from
-    // state on next render anyway.
-  };
-  const threePConvertBtn = document.getElementById('three-p-convert-btn');
-  if (threePConvertBtn) threePConvertBtn.onclick = () => {
-    const html = state.threePInput || '';
-    if (!html.trim()) { alert('Paste an MB prospect-list HTML email first.'); return; }
-    try {
-      state.threePResults = convertMbHtmlToAllThreeP(html, activeThreePCodes());
-      state.threePExpandedCode = activeThreePCodes()[0]; // open first preview by default
-      renderApp();
-    } catch (err) {
-      console.error('[3P convert]', err);
-      alert('Conversion failed — see console for details.');
-    }
-  };
-  const threePClearBtn = document.getElementById('three-p-clear-btn');
-  if (threePClearBtn) threePClearBtn.onclick = () => {
-    state.threePInput = '';
-    state.threePResults = null;
-    state.threePExpandedCode = null;
-    store.meta.set('threePInput', '');
-    renderApp();
-  };
-  // Per-code Preview toggle
-  document.querySelectorAll('[data-tp-toggle]').forEach((el) => {
-    el.onclick = () => {
-      const code = el.dataset.tpToggle;
-      state.threePExpandedCode = state.threePExpandedCode === code ? null : code;
-      renderApp();
-    };
-  });
-  // Per-code download — uses the canonical filename pattern:
-  //   {CLIENTCODE}_{campaign-title}_{VENDORCODE}_MB_{date}.html
-  document.querySelectorAll('[data-tp-download]').forEach((el) => {
-    el.onclick = () => {
-      const code = el.dataset.tpDownload;
-      const r = state.threePResults?.[code];
-      if (!r?.html) return;
-      const parts = deriveCampaignFilenameParts(state.threePInput || r.html);
-      const filename = buildThreePFilename(parts, code);
-      const blob = new Blob([r.html], { type: 'text/html' });
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      a.href = url; a.download = filename; a.style.display = 'none';
-      document.body.appendChild(a); a.click(); document.body.removeChild(a);
-      setTimeout(() => URL.revokeObjectURL(url), 1000);
-    };
-  });
-  // Download all 11 as a real .zip — each file inside named per the canonical
-  // {CLIENTCODE}_{campaign-title}_{VENDORCODE}_MB_{date}.html pattern.
-  const threePDownloadAllBtn = document.getElementById('three-p-download-all-btn');
-  if (threePDownloadAllBtn) threePDownloadAllBtn.onclick = () => {
-    const results = state.threePResults;
-    if (!results) return;
-    const date = new Date().toISOString().slice(0, 10);
-    const parts = deriveCampaignFilenameParts(state.threePInput || results[activeThreePCodes()[0]]?.html || '');
-    const files = activeThreePCodes()
-      .filter((code) => results[code]?.html)
-      .map((code) => ({
-        name: buildThreePFilename(parts, code, date),
-        data: results[code].html,
-      }));
-    if (files.length === 0) return;
-    const blob = buildZip(files);
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    const zipName = `${(parts.clientCode || 'CLIENT')}_${(parts.campaignTitle || 'campaign')}_3P-batch_MB_${date}.zip`;
-    a.href = url; a.download = zipName; a.style.display = 'none';
-    document.body.appendChild(a); a.click(); document.body.removeChild(a);
-    setTimeout(() => URL.revokeObjectURL(url), 1000);
-  };
-
-  // ── Tools tab — tool switcher (Converter / Pitch / Caption) ───────────
-  document.querySelectorAll('.tools-switch').forEach((el) => {
-    el.onclick = () => {
-      const t = el.dataset.tools;
-      state.toolsActive = ['pitch', 'caption'].includes(t) ? t : 'converter';
-      store.meta.set('toolsActive', state.toolsActive);
-      renderApp();
-    };
-  });
   // Campaign editor → toggle an inline Claude generator preloaded with the campaign.
   document.querySelectorAll('[data-open-tool]').forEach((el) => {
     el.onclick = () => openToolForCampaign(el.dataset.openTool, el.dataset.id);
   });
   const editorAssistClose = document.getElementById('editor-assist-close');
-  if (editorAssistClose) editorAssistClose.onclick = () => { state.editorAssist = null; renderApp(); };
-
-  // Campaign editor → LP "open the 12 3P pages" panel.
-  const editorLpBtn = document.getElementById('editor-lp-btn');
-  if (editorLpBtn) editorLpBtn.onclick = async () => {
-    if (state.editorLp) { state.editorLp = false; renderApp(); return; }
-    state.editorLp = true;
+  if (editorAssistClose) editorAssistClose.onclick = () => {
+    state.editorAssist = null;
+    state.assistTab = null;
     renderApp();
-    if (!state.lpTemplates) {
-      try {
-        const r = await fetch('/api/lp-templates');
-        const j = await r.json();
-        state.lpTemplates = j.templates || {};
-      } catch {
-        state.lpTemplates = {};
-      }
-      renderApp();
-    }
+  };
+
+  const editorLpBtn = document.getElementById('editor-lp-btn');
+  if (editorLpBtn) editorLpBtn.onclick = () => {
+    goToLpForCampaign(state.activeCampaignId);
   };
   const editorLpClose = document.getElementById('editor-lp-close');
   if (editorLpClose) editorLpClose.onclick = () => { state.editorLp = false; renderApp(); };
@@ -3633,253 +2987,6 @@ function wire() {
     }
     renderApp();
     setTimeout(() => { state.lpSaveMsg = ''; renderApp(); }, 2500);
-  };
-
-  // ── Tools tab — 3P Vendor Pitch ───────────────────────────────────────
-  const pitchSourceEl = document.getElementById('pitch-source');
-  if (pitchSourceEl) pitchSourceEl.onchange = () => {
-    state.pitch.source = pitchSourceEl.value === 'campaign' ? 'campaign' : 'paste';
-    persistPitchDraft();
-    renderApp();
-  };
-  const pitchInputEl = document.getElementById('pitch-input');
-  if (pitchInputEl) pitchInputEl.oninput = () => {
-    state.pitch.inputHtml = pitchInputEl.value;
-    persistPitchDraft();
-  };
-  const pitchCampaignEl = document.getElementById('pitch-campaign');
-  if (pitchCampaignEl) pitchCampaignEl.onchange = () => {
-    const id = pitchCampaignEl.value;
-    state.pitch.campaignId = id || null;
-    const c = id ? store.get(id) : null;
-    if (c) Object.assign(state.pitch, pitchFieldsFromCampaign(c));
-    persistPitchDraft();
-    renderApp();
-  };
-  // Field inputs — persist without re-render (keeps caret + any manual output edits).
-  const bindPitchField = (id, key) => {
-    const el = document.getElementById(id);
-    if (el) el.oninput = () => { state.pitch[key] = el.value; persistPitchDraft(); };
-  };
-  bindPitchField('pitch-sender', 'sender');
-  bindPitchField('pitch-subject', 'subject');
-  bindPitchField('pitch-preview', 'preview');
-  bindPitchField('pitch-greeting', 'greeting');
-  bindPitchField('pitch-signoff', 'signoff');
-  bindPitchField('pitch-feedback', 'feedback');
-
-  // Subject options mode toggle.
-  const pitchSubjModeEl = document.getElementById('pitch-subject-mode');
-  if (pitchSubjModeEl) pitchSubjModeEl.onchange = () => {
-    state.pitch.subjectMode = pitchSubjModeEl.checked ? 'options' : 'single';
-    persistPitchDraft();
-    renderApp();
-  };
-  // Greeting flip — cycle morning → afternoon → evening (field stays editable).
-  const pitchGreetFlip = document.getElementById('pitch-greeting-flip');
-  if (pitchGreetFlip) pitchGreetFlip.onclick = () => {
-    const cycle = ['Good morning,', 'Good afternoon,', 'Good evening,'];
-    syncPitchFieldsFromDom();
-    const i = cycle.indexOf((state.pitch.greeting || '').trim());
-    state.pitch.greeting = cycle[(i + 1) % cycle.length];
-    persistPitchDraft();
-    renderApp();
-  };
-
-  async function runPitch(mode) {
-    if (state.pitchBusy) return;
-    syncPitchFieldsFromDom();
-    const bodyText = pitchBodyText();
-    if (mode === 'generate' && !bodyText.trim()) {
-      state.pitchError = state.pitch.source === 'campaign'
-        ? 'Pick a campaign with body copy first.'
-        : 'Paste the creative (HTML or plain text) first.';
-      renderApp();
-      return;
-    }
-    state.pitchBusy = true;
-    state.pitchError = '';
-    renderApp();
-    try {
-      const out = await postJson('/api/pitch-claude', {
-        mode,
-        sender: state.pitch.sender,
-        subject: state.pitch.subject,
-        preview: state.pitch.preview,
-        bodyText,
-        subjectMode: state.pitch.subjectMode,
-        priorBlurb: mode === 'revise' ? state.pitch.blurb : '',
-        feedback: mode === 'revise' ? state.pitch.feedback : '',
-        standingNotes: state.pitchNotes,
-      });
-      state.pitch.blurb = out.blurb || state.pitch.blurb;
-      if (state.pitch.subjectMode === 'options' && Array.isArray(out.subjectOptions) && out.subjectOptions.length) {
-        state.pitch.subjectOptions = out.subjectOptions;
-      }
-    } catch (err) {
-      state.pitchError = err.message || 'Pitch request failed.';
-    } finally {
-      state.pitchBusy = false;
-      persistPitchDraft();
-      renderApp();
-    }
-  }
-  const pitchGenBtn = document.getElementById('pitch-generate-btn');
-  if (pitchGenBtn) pitchGenBtn.onclick = () => runPitch('generate');
-  const pitchReviseBtn = document.getElementById('pitch-revise-btn');
-  if (pitchReviseBtn) pitchReviseBtn.onclick = () => runPitch('revise');
-
-  const pitchCopyBtn = document.getElementById('pitch-copy-btn');
-  if (pitchCopyBtn) pitchCopyBtn.onclick = async () => {
-    const ta = document.getElementById('pitch-output');
-    if (!ta) return;
-    try {
-      await navigator.clipboard.writeText(ta.value);
-    } catch {
-      ta.focus(); ta.select(); try { document.execCommand('copy'); } catch { /* noop */ }
-    }
-    pitchCopyBtn.textContent = 'Copied ✓';
-    setTimeout(() => { pitchCopyBtn.textContent = 'Copy pitch'; }, 1400);
-  };
-  const pitchSaveNoteBtn = document.getElementById('pitch-savenote-btn');
-  if (pitchSaveNoteBtn) pitchSaveNoteBtn.onclick = () => {
-    const fb = (document.getElementById('pitch-feedback')?.value || '').trim();
-    if (!fb) { alert('Type the change you want in the feedback box first.'); return; }
-    state.pitchNotes.unshift({ text: fb, at: new Date().toISOString() });
-    persistPitchNotes();
-    renderApp();
-  };
-  document.querySelectorAll('[data-pitch-note-del]').forEach((el) => {
-    el.onclick = () => {
-      const i = Number(el.dataset.pitchNoteDel);
-      if (!Number.isNaN(i)) { state.pitchNotes.splice(i, 1); persistPitchNotes(); renderApp(); }
-    };
-  });
-  const pitchClearBtn = document.getElementById('pitch-clear-btn');
-  if (pitchClearBtn) pitchClearBtn.onclick = () => {
-    if (!confirm('Clear the current pitch draft? Standing notes are kept.')) return;
-    state.pitch = {
-      source: state.pitch.source, inputHtml: '', campaignId: null,
-      greeting: state.pitch.greeting || 'Good morning,', sender: '', subject: '', preview: '',
-      signoff: state.pitch.signoff || 'Chris', subjectMode: state.pitch.subjectMode || 'single',
-      subjectOptions: [], blurb: '', feedback: '',
-    };
-    persistPitchDraft();
-    renderApp();
-  };
-
-  // ── Tools tab — Graphic Caption ───────────────────────────────────────
-  const capSourceEl = document.getElementById('cap-source');
-  if (capSourceEl) capSourceEl.onchange = () => {
-    state.caption.source = capSourceEl.value === 'campaign' ? 'campaign' : 'paste';
-    persistCaptionDraft();
-    renderApp();
-  };
-  const capInputEl = document.getElementById('cap-input');
-  if (capInputEl) capInputEl.oninput = () => { state.caption.inputHtml = capInputEl.value; persistCaptionDraft(); };
-  const capCampaignEl = document.getElementById('cap-campaign');
-  if (capCampaignEl) capCampaignEl.onchange = () => {
-    state.caption.campaignId = capCampaignEl.value || null;
-    persistCaptionDraft();
-    renderApp();
-  };
-  const bindCapField = (id, key) => {
-    const el = document.getElementById(id);
-    if (el) el.oninput = () => { state.caption[key] = el.value; persistCaptionDraft(); };
-  };
-  bindCapField('cap-musthaves', 'mustHaves');
-  bindCapField('cap-cta', 'cta');
-  bindCapField('cap-image', 'imageContext');
-  bindCapField('cap-feedback', 'feedback');
-  const bindCapNum = (id, key) => {
-    const el = document.getElementById(id);
-    if (el) el.oninput = () => { if (Number(el.value) > 0) { state.caption[key] = Number(el.value); persistCaptionDraft(); } };
-  };
-  bindCapNum('cap-maxchars', 'maxChars');
-  bindCapNum('cap-maxlines', 'maxLines');
-
-  async function runCaption(mode) {
-    if (state.captionBusy) return;
-    syncCaptionFieldsFromDom();
-    const bodyText = captionBodyText();
-    if (mode === 'generate' && !bodyText.trim() && !state.caption.mustHaves.trim()) {
-      state.captionError = 'Paste the creative (or pick a campaign), or at least give the must-haves.';
-      renderApp();
-      return;
-    }
-    state.captionBusy = true;
-    state.captionError = '';
-    renderApp();
-    try {
-      const out = await postJson('/api/caption-claude', {
-        mode,
-        bodyText,
-        mustHaves: state.caption.mustHaves,
-        cta: state.caption.cta,
-        imageContext: state.caption.imageContext,
-        maxChars: state.caption.maxChars,
-        maxLines: state.caption.maxLines,
-        priorCaptions: mode === 'revise' ? (state.caption.options || []).join('\n') : '',
-        feedback: mode === 'revise' ? state.caption.feedback : '',
-        standingNotes: state.captionNotes,
-      });
-      state.caption.options = Array.isArray(out.options) ? out.options : [];
-      state.caption.recommendedIndex = Number.isInteger(out.recommendedIndex) ? out.recommendedIndex : 0;
-      state.caption.rationale = out.rationale || '';
-      state.caption.imageNote = out.imageNote || '';
-      state.caption.accuracyFlag = out.accuracyFlag || '';
-    } catch (err) {
-      state.captionError = err.message || 'Caption request failed.';
-    } finally {
-      state.captionBusy = false;
-      persistCaptionDraft();
-      renderApp();
-    }
-  }
-  const capGenBtn = document.getElementById('cap-generate-btn');
-  if (capGenBtn) capGenBtn.onclick = () => runCaption('generate');
-  const capReviseBtn = document.getElementById('cap-revise-btn');
-  if (capReviseBtn) capReviseBtn.onclick = () => runCaption('revise');
-
-  document.querySelectorAll('[data-cap-copy]').forEach((el) => {
-    el.onclick = async () => {
-      const i = Number(el.dataset.capCopy);
-      const opt = state.caption.options[i];
-      if (opt == null) return;
-      // Copy the caption as its two display lines (drop the " / " marker).
-      const text = splitCaptionLines(opt).join('\n');
-      try { await navigator.clipboard.writeText(text); }
-      catch { /* noop */ }
-      el.textContent = 'Copied ✓';
-      setTimeout(() => { el.textContent = 'Copy'; }, 1200);
-    };
-  });
-  const capSaveNoteBtn = document.getElementById('cap-savenote-btn');
-  if (capSaveNoteBtn) capSaveNoteBtn.onclick = () => {
-    const fb = (document.getElementById('cap-feedback')?.value || '').trim();
-    if (!fb) { alert('Type the change you want in the feedback box first.'); return; }
-    state.captionNotes.unshift({ text: fb, at: new Date().toISOString() });
-    persistCaptionNotes();
-    renderApp();
-  };
-  document.querySelectorAll('[data-cap-note-del]').forEach((el) => {
-    el.onclick = () => {
-      const i = Number(el.dataset.capNoteDel);
-      if (!Number.isNaN(i)) { state.captionNotes.splice(i, 1); persistCaptionNotes(); renderApp(); }
-    };
-  });
-  const capClearBtn = document.getElementById('cap-clear-btn');
-  if (capClearBtn) capClearBtn.onclick = () => {
-    if (!confirm('Clear the current caption draft? Standing notes are kept.')) return;
-    state.caption = {
-      source: state.caption.source, inputHtml: '', campaignId: null,
-      mustHaves: '', cta: state.caption.cta || '', imageContext: '',
-      maxChars: state.caption.maxChars || CAPTION_DEFAULTS.maxChars,
-      maxLines: state.caption.maxLines || CAPTION_DEFAULTS.maxLines,
-      options: [], recommendedIndex: 0, rationale: '', imageNote: '', accuracyFlag: '', feedback: '',
-    };
-    persistCaptionDraft();
-    renderApp();
   };
 
   // (Old `create-campaign-btn` / `extract-doc-btn` handlers removed —
@@ -3952,7 +3059,7 @@ function wire() {
       const c = createCampaign({ slug, sourceId, sourceKind: 'client' });
       c.lpConfig.listCodes = getAvailableListCodes(sourceId);
       ensureVariant(c, 'HF');
-      ensureVariant(c, 'MB');
+      ensureVariant(c, 'AM');
       if (sourceId === 'lg_omg') ensureVariant(c, 'OHF');
       applyExtractionToCampaign(c, out);
       markStepDone(c, 'extract', { source: 'ui-step1' });
@@ -3975,45 +3082,6 @@ function wire() {
       renderApp();
     };
   });
-
-  // QA1 — amount picker (preset chips)
-  document.querySelectorAll('[data-set-amount]').forEach((el) => {
-    el.onclick = (ev) => {
-      ev.stopPropagation();
-      const c = activeCampaign();
-      if (!c) return;
-      c.base.defaultDonationAmount = Number(el.dataset.setAmount);
-      saveCampaign(c);
-      renderApp();
-    };
-  });
-
-  // QA1 — monthly/one-time toggle. Drives every auto-generated donate link
-  // (header logo, graphic, sponsor bar, metallic footer). Body CTAs keep their
-  // own tokens, so a monthly campaign can still carry a one-time ask inline.
-  document.querySelectorAll('[data-toggle-recurring]').forEach((el) => {
-    el.onclick = (ev) => {
-      ev.stopPropagation();
-      const c = activeCampaign();
-      if (!c) return;
-      c.base.defaultDonationRecurring = !c.base.defaultDonationRecurring;
-      saveCampaign(c);
-      renderApp();
-    };
-  });
-
-  // QA1 — custom amount prompt
-  const qaAmountCustom = document.getElementById('qa-amount-custom-btn');
-  if (qaAmountCustom) qaAmountCustom.onclick = () => {
-    const c = activeCampaign();
-    if (!c) return;
-    const v = prompt('Custom amount (USD)', String(c.base.defaultDonationAmount || 50));
-    const n = Number(v);
-    if (!v || Number.isNaN(n) || n <= 0) return;
-    c.base.defaultDonationAmount = n;
-    saveCampaign(c);
-    renderApp();
-  };
 
   // QA1 — type picker (Video / Text)
   document.querySelectorAll('[data-set-type]').forEach((el) => {
@@ -4049,7 +3117,7 @@ function wire() {
     };
   });
 
-  // QA1 — list code toggle (HF/MB/OHF)
+  // QA1 — list code toggle (HF/AM/OHF)
   document.querySelectorAll('[data-toggle-listcode]').forEach((el) => {
     el.onclick = (ev) => {
       ev.stopPropagation();
@@ -4204,7 +3272,7 @@ function wire() {
   };
 
   // Done screen — Download HTML uses the canonical render() with a sensible
-  // default variant. Picks HF for clients that have one, otherwise MB-IC.
+  // default variant. Picks HF for clients that have one, otherwise AM-Setlist.
   const doneExportBtn = document.getElementById('done-export-btn');
   if (doneExportBtn) doneExportBtn.onclick = () => {
     const c = activeCampaign();
@@ -4213,15 +3281,15 @@ function wire() {
     const codes = c.lpConfig?.listCodes || [];
     let variantKey = codes.includes('HF') ? 'HF'
                   : codes.includes('OHF') ? 'OHF'
-                  : codes.includes('MB') ? 'MB'
-                  : (client?.houseListId ? 'HF' : 'MB');
+                  : codes.includes('AM') ? 'AM'
+                  : (client?.houseListId ? 'HF' : 'AM');
     const opts = { includeFullDocument: true };
-    if (variantKey === 'MB') opts.destId = 'ic';
+    if (variantKey === 'AM') opts.destId = 'setlist';
     let html;
     try { html = render(c, variantKey, opts); }
     catch (err) { console.error('[done export]', err); alert('Could not export — see console.'); return; }
     const parts = [c.sourceId, c.slug, variantKey.toLowerCase()];
-    if (variantKey === 'MB') parts.push('ic');
+    if (variantKey === 'AM') parts.push('setlist');
     const filename = parts.filter(Boolean).join('-') + '.html';
     const blob = new Blob([html], { type: 'text/html' });
     const url = URL.createObjectURL(blob);
@@ -4262,6 +3330,16 @@ function wire() {
     ev.stopPropagation();
     applyGraphicToBodyFromPanel();
   };
+  const useExampleGraphicBtn = document.getElementById('ed-use-example-graphic');
+  if (useExampleGraphicBtn) useExampleGraphicBtn.onclick = (ev) => {
+    ev.stopPropagation();
+    const c = activeCampaign();
+    const input = document.getElementById('ed-graphic-ftp');
+    if (!c || !input) return;
+    const roadblock = c.graphic?.format === 'roadblock-16-9' || c.type === 'video';
+    input.value = roadblock ? EXAMPLE_VIDEO_GRAPHIC_URL : EXAMPLE_GRAPHIC_URL;
+    applyGraphicToBodyFromPanel();
+  };
 
   const downloadBlob = (blob, filename) => {
     const url = URL.createObjectURL(blob);
@@ -4288,12 +3366,12 @@ function wire() {
     if (!c) return;
     const v = state.variantKey;
     const opts = { includeFullDocument: true };
-    if (v === 'MB') opts.destId = state.previewMbDestId;
+    if (v === 'AM') opts.destId = state.previewAmDestId;
     if (v === '3P') opts.threePCode = state.previewThreePCode;
     try {
       const html = render(c, v, opts);
       const parts = [c.sourceId, c.slug, v.toLowerCase()];
-      if (v === 'MB') parts.push(state.previewMbDestId);
+      if (v === 'AM') parts.push(state.previewAmDestId);
       if (v === '3P') parts.push((state.previewThreePCode || 'av').toLowerCase());
       downloadBlob(new Blob([html], { type: 'text/html' }), `${parts.filter(Boolean).join('-')}.html`);
       flashExportBtn(exportHtmlBtn);
@@ -4303,18 +3381,18 @@ function wire() {
     }
   };
 
-  const exportMbBothBtn = document.getElementById('ed-export-mb-both-btn');
+  const exportMbBothBtn = document.getElementById('ed-export-am-both-btn');
   if (exportMbBothBtn) exportMbBothBtn.onclick = () => {
     const c = activeCampaign();
     if (!c) return;
     try {
-      const files = buildMbIcTldExportFiles(c);
+      const files = buildAmProspectExportFiles(c);
       if (!files.length) return alert('Nothing to export.');
       const zip = buildZip(files);
-      downloadBlob(new Blob([zip], { type: 'application/zip' }), `${c.sourceId}-${c.slug}-mb-ic-tld.zip`);
+      downloadBlob(new Blob([zip], { type: 'application/zip' }), `${c.sourceId}-${c.slug}-am-setlist-bside.zip`);
       flashExportBtn(exportMbBothBtn);
     } catch (err) {
-      console.error('[editor export MB both]', err);
+      console.error('[editor export AM both]', err);
       alert('Could not export — see console for details.');
     }
   };
@@ -4405,6 +3483,19 @@ function wire() {
     renderApp();
   };
 
+  const edSource = document.getElementById('ed-source');
+  if (edSource) edSource.onchange = () => {
+    const c = activeCampaign();
+    if (!c || !edSource.value || edSource.value === c.sourceId) return;
+    if (_editorAutoSaveTimer) {
+      clearTimeout(_editorAutoSaveTimer);
+      _editorAutoSaveTimer = null;
+    }
+    restampCampaignBrand(applySourceClient(c, edSource.value));
+    saveCampaign(c);
+    renderApp();
+  };
+
   // Editor — greeting fallback: strip commas as the user types so the merge
   // tag `[FirstName,fallback=X,]` never gets broken by extra commas.
   const greetInput = document.getElementById('ed-greeting');
@@ -4430,11 +3521,11 @@ function wire() {
     });
   }
 
-  // Editor preview cyclers — MB destination (IC ↔ TLD) and 3P code (AV/BM/.../RMET)
-  document.querySelectorAll('[data-set-mb-dest]').forEach((el) => {
+  // Editor preview cyclers — AM destination (IC ↔ TLD) and 3P code (AV/BM/.../RMET)
+  document.querySelectorAll('[data-set-am-dest]').forEach((el) => {
     el.onclick = (ev) => {
       ev.stopPropagation();
-      state.previewMbDestId = el.dataset.setMbDest;
+      state.previewAmDestId = el.dataset.setAmDest;
       renderApp();
     };
   });
@@ -4456,22 +3547,25 @@ function wire() {
     // copy (activeCampaign() returns a new object every call). Both fields then
     // run through the sanitizer so sneaky donate URLs / YouTube wrappers /
     // externals are stripped or converted before commit.
+    const srcSel = document.getElementById('ed-source');
+    const sourceChanged = !!(srcSel?.value && srcSel.value !== c.sourceId);
+    if (sourceChanged) applySourceClient(c, srcSel.value);
+
     const rawBody = edBodyEditor.readValue() || document.getElementById('body-input')?.value || '';
     const rawPs   = edPsEditor.readValue()   || document.getElementById('ps-input')?.value   || '';
     c.base.bodyHtml = processCampaignBodyHtml(rawBody, {
       stripGreeting: false,
       maxButtons: 2,
       linkRegistry: c.base?.links,
-      defaultDonationAmount: c.base?.defaultDonationAmount,
       theme: CLIENTS[c.sourceId],
     });
     c.base.psHtml   = processCampaignBodyHtml(rawPs, {
       stripGreeting: false,
       maxButtons: 1,
       linkRegistry: c.base?.links,
-      defaultDonationAmount: c.base?.defaultDonationAmount,
       theme: CLIENTS[c.sourceId],
     });
+    if (sourceChanged) restampCampaignBrand(c);
 
     commitSubjectPick(c);
 
@@ -4497,8 +3591,9 @@ function wire() {
       alert('No preview text set — the inbox snippet will fall back to a line pulled from the body copy. Consider writing one for a stronger hook.');
     }
 
-    // Per-campaign signature override
-    {
+    // Per-campaign signature override — skip when we just swapped artists so
+    // the previous name/signoff/sig image don't stick on the new branding.
+    if (!sourceChanged) {
       const so = c.base.signatureOverride = c.base.signatureOverride || {};
       const signoff = document.getElementById('ed-signoff')?.value?.trim() || '';
       const sname   = document.getElementById('ed-sender-name')?.value?.trim() || '';
@@ -4560,8 +3655,7 @@ function wire() {
   if (approveVariantBtn) approveVariantBtn.onclick = () => {
     const c = activeCampaign();
     ensureVariant(c, state.variantKey);
-    c.variants[state.variantKey].approved = true;
-    c.variants[state.variantKey].approvedAt = new Date().toISOString();
+    approveVariant(c, state.variantKey);
     saveCampaign(c);
     renderApp();
   };
@@ -4633,7 +3727,7 @@ function wire() {
       try {
         // Canonical render for this list's variant + destination (the big rule).
         const renderOpts = { includeFullDocument: true };
-        if (variantKey === 'MB') renderOpts.destId = destId;
+        if (variantKey === 'AM') renderOpts.destId = destId;
         const html = render(c, variantKey, renderOpts);
 
         // Throws on any missing required field before we ever hit the network.
@@ -4801,8 +3895,11 @@ function wire() {
     renderApp();
   };
 
-  if (state.tab === 'batch') {
-    wireBatchPanel(state, { saveCampaign, renderApp });
+  if (state.editorAssist) {
+    wireToolsPanel(state, { renderApp, openLp: goToLpForCampaign });
+  }
+  if (state.tab === 'rentals') {
+    wireDistributionPanel(state, { renderApp });
   }
 }
 
@@ -5269,6 +4366,9 @@ const QA_RTF_EDITORS = [qaBodyEditor, qaPsEditor, edBodyEditor, edPsEditor];
 // so they survive a reload and are intentionally not counted here.)
 window.__signalHasUnsavedChanges = function () {
   try {
+    const el = document.activeElement;
+    const tag = (el?.tagName || '').toLowerCase();
+    if (tag === 'input' || tag === 'textarea' || tag === 'select' || el?.isContentEditable) return true;
     return QA_RTF_EDITORS.some((ed) => ed && ed.mountedFor != null && ed.dirty === true);
   } catch {
     return false;
@@ -5313,8 +4413,7 @@ function renderApp() {
 //   #/               → home
 //   #/campaigns      → campaigns
 //   #/clients        → clients
-//   #/rentals        → rentals
-//   #/tools          → tools
+//   #/rentals        → rentals (Sponsored)
 //   #/upload         → step1
 //   #/qa1/<id>       → step2 (QA1 editor)
 //   #/edit/<id>      → editor (full campaign editor with previewer)
@@ -5330,11 +4429,9 @@ function renderApp() {
 
 const TAB_TO_ROUTE = {
   home:      '/',
-  batch:     '/batch',
   campaigns: '/campaigns',
   clients:   '/clients',
   rentals:   '/rentals',
-  tools:     '/tools',
   step1:     '/upload',
   step2:     '/qa1',
   editor:    '/edit',
@@ -5360,6 +4457,7 @@ function parseHash(hash) {
   // Split on /. e.g. "/edit/c-1234" → ["", "edit", "c-1234"]
   const parts = path.split('/').filter(Boolean);
   const head = '/' + (parts[0] || '');
+  // Retired routes (e.g. #/tools, #/batch) fall back to Home.
   const tab = ROUTE_TO_TAB[head];
   if (!tab) return { tab: 'home', campaignId: null };
   const campaignId = parts[1] || null;

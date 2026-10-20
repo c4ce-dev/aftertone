@@ -1,10 +1,10 @@
 import { CLIENTS } from '../hub/clients.js';
 import { LISTS } from '../hub/lists.js';
 
-export function destinationIdForVariant(sourceId, variantKey) {
+export function destinationIdForVariant(sourceId, variantKey, destId) {
   if (variantKey === 'HF') return CLIENTS[sourceId]?.houseListId;
-  if (variantKey === 'OHF') return CLIENTS[sourceId]?.crossHouseListId;
-  return 'ic';
+  if (destId) return destId;
+  return 'setlist';
 }
 
 export function sendyListSlugForVariant(sourceId, variantKey) {

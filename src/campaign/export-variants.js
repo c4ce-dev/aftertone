@@ -1,7 +1,7 @@
 // src/campaign/export-variants.js
 //
 // Build every HTML export slice for a campaign — HF, OHF (if applicable),
-// MB×IC, MB×TLD, and all 11 3P vendor codes. Used by batch zip export.
+// AM×IC, AM×TLD, and all 11 3P vendor codes. Used by batch zip export.
 
 import { CLIENTS } from '../hub/clients.js';
 import { THREE_P_CODES, buildTitle } from './schema.js';
@@ -52,19 +52,15 @@ export function listCampaignExportTargets(campaign) {
   if (client.houseListId) {
     targets.push({ variantKey: 'HF', opts: {}, suffix: 'hf' });
   }
-  if (client.crossHouseListId) {
-    targets.push({ variantKey: 'OHF', opts: {}, suffix: 'ohf' });
-  }
-
   targets.push(
-    { variantKey: 'MB', opts: { destId: 'ic' }, suffix: 'mb-ic' },
-    { variantKey: 'MB', opts: { destId: 'tld' }, suffix: 'mb-tld' },
+    { variantKey: 'AM', opts: { destId: 'setlist' }, suffix: 'am-setlist' },
+    { variantKey: 'AM', opts: { destId: 'bside' }, suffix: 'am-bside' },
   );
 
   for (const code of THREE_P_CODES) {
     targets.push({
       variantKey: '3P',
-      opts: { destId: 'ic', threePCode: code },
+      opts: { destId: 'setlist', threePCode: code },
       suffix: `3p-${code.toLowerCase()}`,
     });
   }
@@ -205,7 +201,7 @@ export function buildCampaignAiBriefMarkdown(campaign, opts = {}) {
     lines.push(
       '',
       '## Routing (when HTML is exported)',
-      `- ${manifest.total} rendered variants (${manifest.house} house, ${manifest.mb} MB, ${manifest.threeP}×3P)`,
+      `- ${manifest.total} rendered variants (${manifest.house} house, ${manifest.am} AM, ${manifest.threeP}×3P)`,
     );
   }
 
@@ -302,17 +298,17 @@ export function buildCampaignAiExportBundle(campaign, opts = {}) {
 }
 
 /**
- * MB prospect sends — IC + TLD in one zip.
+ * AM prospect sends — IC + TLD in one zip.
  *
  * @param {object} campaign
  * @param {{ includeFullDocument?: boolean }} [opts]
  * @returns {{ name: string, content: string }[]}
  */
-export function buildMbIcTldExportFiles(campaign, opts = {}) {
+export function buildAmProspectExportFiles(campaign, opts = {}) {
   const { includeFullDocument = true } = opts;
   const targets = [
-    { variantKey: 'MB', opts: { destId: 'ic' }, suffix: 'mb-ic' },
-    { variantKey: 'MB', opts: { destId: 'tld' }, suffix: 'mb-tld' },
+    { variantKey: 'AM', opts: { destId: 'setlist' }, suffix: 'am-setlist' },
+    { variantKey: 'AM', opts: { destId: 'bside' }, suffix: 'am-bside' },
   ];
   return renderExportTargets(campaign, targets, includeFullDocument);
 }
@@ -328,7 +324,7 @@ export function buildAllThreePExportFiles(campaign, opts = {}) {
   const { includeFullDocument = true, codes = THREE_P_CODES } = opts;
   const targets = codes.map((code) => ({
     variantKey: '3P',
-    opts: { destId: 'ic', threePCode: code },
+    opts: { destId: 'setlist', threePCode: code },
     suffix: `3p-${code.toLowerCase()}`,
   }));
   return renderExportTargets(campaign, targets, includeFullDocument);
@@ -369,7 +365,7 @@ export function buildBatchExportFiles(campaigns, opts = {}) {
 const DEBUG_3P_CODE = THREE_P_CODES[0];
 
 /**
- * Slim export for debugging — HF, OHF (if any), MB×IC, MB×TLD, one 3P, plus raw JSON.
+ * Slim export for debugging — HF, OHF (if any), AM×IC, AM×TLD, one 3P, plus raw JSON.
  *
  * @param {object} campaign
  * @returns {{ name: string, content: string }[]}
@@ -381,13 +377,12 @@ export function buildDebugExportFiles(campaign) {
   /** @type {ExportTarget[]} */
   const targets = [];
   if (client.houseListId) targets.push({ variantKey: 'HF', opts: {}, suffix: 'hf' });
-  if (client.crossHouseListId) targets.push({ variantKey: 'OHF', opts: {}, suffix: 'ohf' });
   targets.push(
-    { variantKey: 'MB', opts: { destId: 'ic' }, suffix: 'mb-ic' },
-    { variantKey: 'MB', opts: { destId: 'tld' }, suffix: 'mb-tld' },
+    { variantKey: 'AM', opts: { destId: 'setlist' }, suffix: 'am-setlist' },
+    { variantKey: 'AM', opts: { destId: 'bside' }, suffix: 'am-bside' },
     {
       variantKey: '3P',
-      opts: { destId: 'ic', threePCode: DEBUG_3P_CODE },
+      opts: { destId: 'setlist', threePCode: DEBUG_3P_CODE },
       suffix: `3p-${DEBUG_3P_CODE.toLowerCase()}`,
     },
   );
@@ -439,8 +434,8 @@ export function buildBatchDebugExportFiles(campaigns) {
 /** Human summary for UI toasts. */
 export function exportManifestSummary(campaign) {
   const targets = listCampaignExportTargets(campaign);
-  const house = targets.filter((t) => t.variantKey === 'HF' || t.variantKey === 'OHF').length;
-  const mb = targets.filter((t) => t.variantKey === 'MB').length;
+  const house = targets.filter((t) => t.variantKey === 'HF').length;
+  const am = targets.filter((t) => t.variantKey === 'AM').length;
   const threeP = targets.filter((t) => t.variantKey === '3P').length;
-  return { total: targets.length, house, mb, threeP };
+  return { total: targets.length, house, am, threeP };
 }

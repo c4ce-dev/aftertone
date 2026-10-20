@@ -75,7 +75,7 @@ describe('sendy registry — verified brand ids', () => {
 });
 
 describe('allowedSendyListsForCampaign — routing', () => {
-  test('OMG campaign → HF(omg) + MB(ic,tld), no OHF', () => {
+  test('OMG campaign → HF(omg) + AM(ic,tld), no OHF', () => {
     const c = createCampaign({ slug: 't', sourceId: 'omg', sourceKind: 'client' });
     const rows = allowedSendyListsForCampaign(c);
     const slugs = rows.map((r) => r.slug);

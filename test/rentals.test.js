@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 import {
   parseDonorBureauPaste,
   extractRentalSubjectOptions,
-  addMediaBridgeTracking,
+  addAftertoneTracking,
   extractSponsorFromFilename,
   extractPreviewSnippet,
   createRentalFromFile,
@@ -13,7 +13,17 @@ import {
   subjectForRentalList,
   wrapSponsoredRentalForList,
   validateRentalForPush,
+  processDistributionBatch,
+  createExampleSponsoredRental,
+  createExampleSponsoredSet,
+  mergeExampleSponsoredRentals,
+  EXAMPLE_SPONSORED_PARTNERS,
+  buildFeaturedCreativeHtml,
+  isolateSponsoredRentals,
+  isolateHouseCampaigns,
+  SPONSORED_LIST_HEADER_LOGO,
 } from '../src/campaign/rentals.js';
+import { buildSampleCampaignForClient, buildDemoCampaigns } from '../src/campaign/seed-campaigns.js';
 
 let passed = 0, failed = 0;
 function test(name, fn) {
@@ -27,7 +37,7 @@ function describe(label, fn) { console.log(`\n${label}`); fn(); }
 // ──────────────────────────────────────────────────────────────────────────
 
 const SAMPLE_DONOR_BUREAU_PASTE = `
-Creative Details for Poll MB-94292
+Creative Details for Poll AM-94292
 
 Message Type
 Email
@@ -36,7 +46,7 @@ Client Name
 NCPD
 
 Creative ID
-Em-MB94292
+Em-AM94292
 
 Subject/Title
 Trump just blasted RINOs again
@@ -72,7 +82,7 @@ describe('parseDonorBureauPaste', () => {
     const r = parseDonorBureauPaste(SAMPLE_DONOR_BUREAU_PASTE);
     assert.equal(r.errors.length, 0, `unexpected errors: ${r.errors.join(', ')}`);
     assert.equal(r.clientName, 'NCPD');
-    assert.equal(r.creativeId, 'Em-MB94292');
+    assert.equal(r.creativeId, 'Em-AM94292');
     assert.equal(r.subject, 'Trump just blasted RINOs again');
     assert.equal(r.preheader, "The truth about who's blocking the agenda");
     assert.equal(r.fromAlias, 'James Carter');
@@ -124,29 +134,29 @@ Subject 3 - Third option
   });
 });
 
-describe('addMediaBridgeTracking', () => {
+describe('addAftertoneTracking', () => {
   test('preserves vendor UTMs and fills utm_term when unused', () => {
     const url = 'https://example.com/?utm_campaign=vendor&utm_medium=revshare&utm_source=vendor&utm_content=button10&amount=10';
     assert.equal(
-      addMediaBridgeTracking(url),
-      url + '&utm_term=mb',
+      addAftertoneTracking(url),
+      url + '&utm_term=am',
     );
   });
 
-  test('supports destination-specific MB values', () => {
+  test('supports destination-specific AM values', () => {
     const url = 'https://example.com/?utm_campaign=vendor&utm_content=button10';
-    assert.equal(addMediaBridgeTracking(url, 'mb-ic'), url + '&utm_term=mb-ic');
-    assert.equal(addMediaBridgeTracking(url, 'mb-tld'), url + '&utm_term=mb-tld');
+    assert.equal(addAftertoneTracking(url, 'am-setlist'), url + '&utm_term=am-setlist');
+    assert.equal(addAftertoneTracking(url, 'am-bside'), url + '&utm_term=am-bside');
   });
 
   test('uses the next unused slot and never overwrites an occupied slot', () => {
     const url = 'https://example.com/?utm_term=vendor&utm_content=creative&utm_source=vendor';
-    assert.equal(addMediaBridgeTracking(url), url + '&utm_medium=mb');
+    assert.equal(addAftertoneTracking(url), url + '&utm_medium=am');
   });
 
   test('leaves a fully occupied vendor UTM set untouched', () => {
     const url = 'https://example.com/?utm_term=a&utm_content=b&utm_medium=c&utm_source=d&utm_campaign=e';
-    assert.equal(addMediaBridgeTracking(url), url);
+    assert.equal(addAftertoneTracking(url), url);
   });
 });
 
@@ -182,11 +192,11 @@ describe('createRentalFromFile', () => {
     const r = createRentalFromFile(file, SAMPLE_SPONSORED_BODY);
     assert.equal(r.fileName, 'NCPD-EM-193B.html');
     assert.equal(r.formData.clientName, 'NCPD');
-    assert.equal(r.formData.campaignTitle, null);
+    assert.equal(r.formData.campaignTitle, 'NCPD-EM-193B');
     assert.ok(r.html.length > 0);
     assert.ok(r.html.includes('https://example.com/donate'));
     assert.ok(r.id.startsWith('rental-'));
-    assert.deepEqual(r.lists, ['ic', 'tld']);
+    assert.deepEqual(r.lists, ['setlist', 'bside', 'backstage']);
   });
   test('detects NCPD filename as sanitized-eligible', () => {
     const r = createRentalFromFile({ name: 'NCPD-EM-1.html' }, '<p>x</p>');
@@ -225,19 +235,19 @@ describe('subjectForRentalList', () => {
     r.formData.subject = 'Default subject';
     r.formData.subjectIc = 'IC test subject';
     r.formData.subjectTld = 'TLD test subject';
-    assert.equal(subjectForRentalList(r, 'ic'), 'IC test subject');
-    assert.equal(subjectForRentalList(r, 'tld'), 'TLD test subject');
+    assert.equal(subjectForRentalList(r, 'setlist'), 'IC test subject');
+    assert.equal(subjectForRentalList(r, 'bside'), 'TLD test subject');
     r.formData.subjectTld = '';
-    assert.equal(subjectForRentalList(r, 'tld'), 'IC test subject');
+    assert.equal(subjectForRentalList(r, 'bside'), 'IC test subject');
   });
 
   test('cross-falls back in either direction', () => {
     const r = createRentalFromFile({ name: 'X.html' }, SAMPLE_SPONSORED_BODY);
     r.formData.subjectIc = 'IC only';
-    assert.equal(subjectForRentalList(r, 'tld'), 'IC only');
+    assert.equal(subjectForRentalList(r, 'bside'), 'IC only');
     r.formData.subjectIc = '';
     r.formData.subjectTld = 'TLD only';
-    assert.equal(subjectForRentalList(r, 'ic'), 'TLD only');
+    assert.equal(subjectForRentalList(r, 'setlist'), 'TLD only');
   });
 
   test('list-specific subjects can satisfy validation without a default', () => {
@@ -251,39 +261,63 @@ describe('subjectForRentalList', () => {
 });
 
 describe('wrapSponsoredRentalForList', () => {
-  test('IC wrap includes IC wordmark + IC footer + sponsor name', () => {
+  test('Setlist wrap includes wordmark + footer + sponsor name', () => {
     const r = createRentalFromFile({ name: 'NCPD-1.html' }, SAMPLE_SPONSORED_BODY);
     applyParseToRental(r, parseDonorBureauPaste(SAMPLE_DONOR_BUREAU_PASTE));
-    const html = wrapSponsoredRentalForList(r, 'ic');
-    assert.match(html, /IC_wordmark-main\.png/);
-    assert.match(html, /<title>Independent Citizen<\/title>/);
+    const html = wrapSponsoredRentalForList(r, 'setlist');
+    assert.match(html, /THE SETLIST/);
+    assert.match(html, /<svg /);
+    assert.match(html, /<title>The Setlist<\/title>/);
     assert.match(html, /from our sponsor, NCPD/);
     assert.match(html, /padding-top:16px;padding-bottom:8px/);
     assert.match(html, /margin:0 0 10px 0/);
-    assert.match(html, /&copy; 2026 Independent Citizen/);
+    assert.match(html, /&copy; 2026 The Setlist/);
+    assert.match(html, /PO Box 2046/);
     assert.match(html, /href="\[unsubscribe\]"/);
-    assert.match(html, /margin:2px 0 0.*To be removed from this list/);
-    assert.ok(!/TLD-Logo-v2\.png/.test(html));
+    assert.match(html, /href="\[webversion\]"/);
+    assert.match(html, /Don't want these emails\?/);
+    const addr = html.indexOf('The Setlist<br>PO Box 2046');
+    const copy = html.indexOf('&copy; 2026 The Setlist · Aftertone Media');
+    const notice = html.indexOf("You're receiving this because you subscribed to The Setlist updates from Aftertone Media.");
+    const web = html.indexOf('href="[webversion]"');
+    const unsubFooter = html.lastIndexOf('href="[unsubscribe]"');
+    assert.ok(copy > -1 && addr > copy, 'copyright then address');
+    assert.ok(notice > addr, 'address then receiving notice');
+    assert.ok(web > notice, 'receiving notice then view in browser');
+    assert.ok(unsubFooter > web, 'view in browser then unsubscribe');
+    assert.doesNotMatch(html, /c\/o Aftertone Media/);
+    assert.doesNotMatch(html, /To opt-out of marketing emails like these/);
   });
 
-  test('TLD wrap includes TLD logo + dark footer', () => {
+  test('B-Side wrap includes dark footer', () => {
     const r = createRentalFromFile({ name: 'NCPD-1.html' }, SAMPLE_SPONSORED_BODY);
     applyParseToRental(r, parseDonorBureauPaste(SAMPLE_DONOR_BUREAU_PASTE));
-    const html = wrapSponsoredRentalForList(r, 'tld');
-    assert.match(html, /TLD-Logo-v2\.png/);
-    assert.match(html, /<title>The Liberty Dispatch<\/title>/);
-    assert.match(html, /&copy; 2026 The Liberty Dispatch/);
-    assert.match(html, /background-color:#292c34/);
-    assert.ok(!/IC_wordmark-main\.png/.test(html));
+    const html = wrapSponsoredRentalForList(r, 'bside');
+    assert.match(html, /B-SIDE/);
+    assert.match(html, /<svg /);
+    assert.match(html, /<title>B-Side<\/title>/);
+    assert.match(html, /&copy; 2026 B-Side/);
+    assert.match(html, /background:#292c34/);
   });
 
-  test('preserves vendor hrefs, adds MB tracking, and preserves system links', () => {
+  test('Backstage wrap uses industry branding', () => {
+    const r = createRentalFromFile({ name: 'NCPD-1.html' }, SAMPLE_SPONSORED_BODY);
+    applyParseToRental(r, parseDonorBureauPaste(SAMPLE_DONOR_BUREAU_PASTE));
+    const html = wrapSponsoredRentalForList(r, 'backstage');
+    assert.match(html, /BACKSTAGE/);
+    assert.match(html, /<svg /);
+    assert.match(html, /<title>Backstage<\/title>/);
+    assert.match(html, /&copy; 2026 Backstage/);
+    assert.match(html, /am-backstage/);
+  });
+
+  test('preserves vendor hrefs, adds AM tracking, and preserves system links', () => {
     const html = `<a href="https://elsewhere/path?utm_content=vendor">link</a> <a href="[unsubscribe]">unsub</a>`;
     const r = createRentalFromFile({ name: 'X.html' }, html);
     r.formData.clientName = 'X';
-    r.formData.landingPage = 'https://landing.example.com/?utm_term=mb';
-    const out = wrapSponsoredRentalForList(r, 'ic');
-    assert.match(out, /href="https:\/\/elsewhere\/path\?utm_content=vendor&utm_term=mb-ic"/);
+    r.formData.landingPage = 'https://landing.example.com/?utm_term=am';
+    const out = wrapSponsoredRentalForList(r, 'setlist');
+    assert.match(out, /href="https:\/\/elsewhere\/path\?utm_content=vendor&utm_term=am-setlist"/);
     assert.match(out, /href="\[unsubscribe\]"/);
   });
 
@@ -291,7 +325,7 @@ describe('wrapSponsoredRentalForList', () => {
     const r = createRentalFromFile({ name: 'X.html' },
       '<html><head><style>body{color:red}</style></head><body><p>BODY-CONTENT-MARKER</p></body></html>');
     r.formData.clientName = 'X';
-    const out = wrapSponsoredRentalForList(r, 'ic');
+    const out = wrapSponsoredRentalForList(r, 'setlist');
     // Inner body content shows up
     assert.ok(out.includes('BODY-CONTENT-MARKER'));
   });
@@ -302,8 +336,8 @@ describe('validateRentalForPush', () => {
     const r = createRentalFromFile({ name: 'X.html' }, SAMPLE_SPONSORED_BODY);
     const errs = validateRentalForPush(r);
     // clientName auto-derived from filename → "X"; missing subject + fromAlias
-    assert.ok(errs.includes('IC or TLD subject'));
-    assert.ok(errs.includes('From Alias'));
+    assert.ok(errs.includes('Subject'));
+    assert.ok(errs.includes('From name'));
   });
 
   test('returns empty when all required fields filled', () => {
@@ -367,7 +401,7 @@ describe('batch flow — multi-file ingest + Donor Bureau apply + push wrap', ()
   });
 
   test('dry-run push: iterates N rentals × M lists → produces N×M wrapped emails', () => {
-    const lists = ['ic', 'tld'];
+    const lists = ['setlist', 'bside'];
     const files = [
       { name: 'NCPD-EM-1.html' },
       { name: 'NCPD-EM-2.html' },
@@ -384,17 +418,15 @@ describe('batch flow — multi-file ingest + Donor Bureau apply + push wrap', ()
     }
     assert.equal(wraps.length, files.length * lists.length);
 
-    const ic = wraps.filter((w) => w.list === 'ic');
-    const tld = wraps.filter((w) => w.list === 'tld');
+    const ic = wraps.filter((w) => w.list === 'setlist');
+    const tld = wraps.filter((w) => w.list === 'bside');
     ic.forEach((w) => {
-      assert.match(w.html, /IC_wordmark-main\.png/);
-      assert.match(w.html, /Independent Citizen/);
-      assert.ok(!/TLD-Logo-v2\.png/.test(w.html));
+      assert.match(w.html, /THE SETLIST/);
+      assert.match(w.html, /The Setlist/);
     });
     tld.forEach((w) => {
-      assert.match(w.html, /TLD-Logo-v2\.png/);
-      assert.match(w.html, /The Liberty Dispatch/);
-      assert.ok(!/IC_wordmark-main\.png/.test(w.html));
+      assert.match(w.html, /B-SIDE/);
+      assert.match(w.html, /B-Side/);
     });
     // Every wrapped doc starts with a proper doctype + has unsubscribe placeholder
     wraps.forEach((w) => {
@@ -415,29 +447,152 @@ describe('batch flow — multi-file ingest + Donor Bureau apply + push wrap', ()
       assert.ok(wrapped.length > 100);
       r.pushStatus[list] = 'success';
     }
-    assert.deepEqual(Object.keys(r.pushStatus).sort(), ['ic', 'tld']);
-    assert.equal(r.pushStatus.ic, 'success');
-    assert.equal(r.pushStatus.tld, 'success');
+    assert.deepEqual(Object.keys(r.pushStatus).sort(), ['backstage', 'bside', 'setlist']);
+    assert.equal(r.pushStatus.setlist, 'success');
+    assert.equal(r.pushStatus.bside, 'success');
   });
 
   test('non-Donor-Bureau (Olympic) flow — apply formData directly without parse', () => {
     const r = createRentalFromFile(
       { name: 'OLY-1.html' },
       SAMPLE_SPONSORED_BODY,
-      { vendor: 'olympic', lists: ['ic'] },
+      { vendor: 'olympic', lists: ['setlist'] },
     );
     // Manually populate as the Olympic intake form would
     r.formData.clientName = 'OlympicSponsor';
     r.formData.campaignTitle = 'OlympicSponsor ( Test ) [OM] - 09/02/26';
     r.formData.subject = 'Sponsor Update';
     r.formData.fromAlias = 'Olympic Media';
-    r.formData.landingPage = 'https://landing.example.com/?utm_term=mb';
+    r.formData.landingPage = 'https://landing.example.com/?utm_term=am';
     assert.equal(r.vendor, 'olympic');
-    assert.deepEqual(r.lists, ['ic']);
+    assert.deepEqual(r.lists, ['setlist']);
     assert.equal(validateRentalForPush(r).length, 0);
-    const wrapped = wrapSponsoredRentalForList(r, 'ic');
+    const wrapped = wrapSponsoredRentalForList(r, 'setlist');
     assert.match(wrapped, /from our sponsor, OlympicSponsor/);
     assert.match(wrapped, /landing\.example\.com/);
+  });
+});
+
+describe('processDistributionBatch', () => {
+  test('stamps each file for each destination and reports validation', () => {
+    const r = createRentalFromFile({ name: 'MIRA-1.html' }, SAMPLE_SPONSORED_BODY);
+    r.formData.fromAlias = 'Aftertone';
+    r.formData.subjectIc = 'Midnight Static is out';
+    r.formData.landingPage = 'https://example.com/listen';
+    const report = processDistributionBatch([r], ['setlist', 'bside', 'backstage']);
+    assert.equal(report.total, 3);
+    assert.equal(report.ok, 3);
+    assert.ok(report.items.every((i) => i.html.includes('Unsubscribe') || i.html.includes('unsubscribe')));
+    assert.match(report.items.find((i) => i.destId === 'backstage').html, /BACKSTAGE/);
+  });
+});
+
+describe('AM / sponsored isolation', () => {
+  test('sponsored picker drops camp-* wrappers and AM campaign rows', () => {
+    const partner = createExampleSponsoredRental();
+    const uploaded = createRentalFromFile({ name: 'partner.html' }, SAMPLE_SPONSORED_BODY);
+    const wrapped = createRentalFromFile({ name: 'glass-harbor.html' }, SAMPLE_SPONSORED_BODY);
+    wrapped.id = 'camp-glass-harbor';
+    wrapped.campaignId = 'glass-harbor';
+    const mixed = isolateSponsoredRentals([partner, uploaded, wrapped, { id: 'camp-x', campaignId: 'x' }]);
+    assert.deepEqual(mixed.map((r) => r.id).sort(), [partner.id, uploaded.id].sort());
+  });
+
+  test('house campaign list drops rental-shaped records', () => {
+    const am = buildSampleCampaignForClient('glass');
+    const rental = createExampleSponsoredRental();
+    const rows = isolateHouseCampaigns([am, rental, { id: 'camp-am', slug: 'x', sourceId: 'glass' }]);
+    assert.equal(rows.length, 1);
+    assert.equal(rows[0].id, am.id);
+    assert.ok(am.slug);
+    assert.doesNotMatch(String(am.id), /^rental-/);
+  });
+
+  test('example creative is a rental, sample doc is an AM campaign', () => {
+    const rental = createExampleSponsoredRental();
+    const sample = buildSampleCampaignForClient('glass');
+    assert.ok(isolateSponsoredRentals([rental]).length === 1);
+    assert.equal(isolateSponsoredRentals([sample]).length, 0);
+    assert.ok(isolateHouseCampaigns([sample]).length === 1);
+    assert.equal(isolateHouseCampaigns([rental]).length, 0);
+  });
+});
+
+describe('example sponsored creative', () => {
+  test('featured builder ships a complete email with hero and CTAs', () => {
+    const html = buildFeaturedCreativeHtml({
+      title: 'Night Glass',
+      artist: 'Glass Harbor',
+      kicker: 'Deluxe vinyl',
+      paragraphs: ['Body copy here.'],
+      ctas: [{ href: 'https://example.com', label: 'Pre-order the vinyl' }],
+    });
+    assert.match(html, /<!DOCTYPE html>/i);
+    assert.match(html, /Night Glass/);
+    assert.match(html, /Pre-order the vinyl/);
+    assert.match(html, /\[FirstName,fallback=Friend\]/);
+  });
+
+  test('is list-ready and stamps with destination wordmarks', () => {
+    const r = createExampleSponsoredRental();
+    assert.equal(validateRentalForPush(r).length, 0);
+    assert.match(r.html, /Harborline Records/i);
+    assert.match(r.html, /Pre-order the vinyl/);
+    assert.match(r.html, /Night Glass/);
+    assert.doesNotMatch(r.html, /Trump|RINO|WinRed|donate/i);
+    const setlist = wrapSponsoredRentalForList(r, 'setlist');
+    assert.match(setlist, /THE SETLIST/);
+    assert.match(setlist, /<svg /);
+    assert.match(setlist, /from our sponsor, Harborline Records/);
+    assert.match(setlist, /harborlinerecords\.example/);
+    assert.match(SPONSORED_LIST_HEADER_LOGO.setlist, /THE SETLIST/);
+    assert.match(SPONSORED_LIST_HEADER_LOGO.bside, /B-SIDE/);
+    assert.match(SPONSORED_LIST_HEADER_LOGO.backstage, /BACKSTAGE/);
+  });
+
+  test('example set is multiple 3P partners, not AM house artists', () => {
+    const set = createExampleSponsoredSet();
+    assert.ok(set.length >= 4);
+    const names = set.map((r) => r.formData.clientName);
+    assert.deepEqual(new Set(names).size, names.length);
+    assert.ok(names.includes('Harborline Records'));
+    assert.ok(names.includes('Northroom Live'));
+    assert.ok(names.includes('Coil Press'));
+    assert.ok(names.includes('Tidepool Radio'));
+    for (const r of set) {
+      assert.equal(validateRentalForPush(r).length, 0);
+      assert.match(r.html, /padding:42px 24px/);
+      assert.match(r.html, /\[FirstName,fallback=/);
+      assert.ok(isolateSponsoredRentals([r]).length === 1);
+      assert.doesNotMatch(r.html, /Trump|RINO|WinRed|Anedot|donate/i);
+    }
+    const amIds = /mira|redline|glass harbor|nightschool|lowvolt/i;
+    assert.equal(names.filter((n) => amIds.test(n)).length, 0);
+    assert.equal(EXAMPLE_SPONSORED_PARTNERS.some((p) => p.id === 'mira'), false);
+  });
+
+  test('merge adds missing example partners without duplicating', () => {
+    const first = createExampleSponsoredRental();
+    const once = mergeExampleSponsoredRentals([first]);
+    assert.equal(once.rentals.length, EXAMPLE_SPONSORED_PARTNERS.length);
+    assert.equal(once.added.length, EXAMPLE_SPONSORED_PARTNERS.length - 1);
+    const twice = mergeExampleSponsoredRentals(once.rentals);
+    assert.equal(twice.added.length, 0);
+    assert.equal(twice.rentals.length, EXAMPLE_SPONSORED_PARTNERS.length);
+  });
+});
+
+describe('AM demo campaigns', () => {
+  test('buildDemoCampaigns seeds all five house clients', () => {
+    const rows = buildDemoCampaigns();
+    assert.deepEqual(rows.map((c) => c.sourceId).sort(), ['glass', 'lowvolt', 'mira', 'nightschool', 'redline']);
+    for (const c of rows) {
+      assert.ok(c.lpConfig.ctaUrl);
+      assert.ok((c.lpConfig.supportingCopy || '').length > 180);
+      assert.match(c.base.bodyHtml, /padding:42px 24px/);
+      assert.equal(isolateHouseCampaigns([c]).length, 1);
+      assert.equal(isolateSponsoredRentals([c]).length, 0);
+    }
   });
 });
 

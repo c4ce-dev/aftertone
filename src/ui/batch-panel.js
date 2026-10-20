@@ -54,7 +54,7 @@ export function ensureBatchUpload(state) {
     state.batchUpload = {
       rows: [],            // { name, relPath, slug, sourceId, status, error, campaignId }
       running: false,
-      defaultSourceId: 'omg',
+      defaultSourceId: 'mira',
       controller: null,    // AbortController for the in-flight run
     };
   }
@@ -107,7 +107,7 @@ function exportSummaryLine(c) {
   const m = exportManifestSummary(c);
   const parts = [];
   if (m.house) parts.push(`${m.house} house`);
-  if (m.mb) parts.push(`${m.mb} MB`);
+  if (m.am) parts.push(`${m.am} AM`);
   if (m.threeP) parts.push(`${m.threeP}×3P`);
   return `<span class="batch-export-summary">${m.total} HTML${parts.length ? ` · ${parts.join(' · ')}` : ''}</span>`;
 }
@@ -287,7 +287,7 @@ export function batchView(state) {
     : selected.map((c) => bulkEditRow(c, state.batchDraft[c.id] || buildBatchDraft(c), state)).join('');
 
   const exportSummary = totals
-    ? `<p class="batch-bulk-summary">${totals.files} HTML files across ${totals.campaigns} campaign(s) (~${totals.per} each: HF + MB IC/TLD + 11×3P${selected.some((c) => {
+    ? `<p class="batch-bulk-summary">${totals.files} HTML files across ${totals.campaigns} campaign(s) (~${totals.per} each: HF + AM IC/TLD + 11×3P${selected.some((c) => {
       const m = mergedCampaign(c, state.batchDraft[c.id]);
       return exportManifestSummary(m).house > 1;
     }) ? ' + OHF where applicable' : ''})</p>`
@@ -323,7 +323,7 @@ export function batchView(state) {
           <button class="btn" type="button" id="batch-ai-bundle-btn" ${bulkDisabled}
             title="Zip: ai-brief.md + campaign.json per selected row (subjects, preview, plain text — no HTML)">Export AI bundle</button>
           <button class="btn batch-debug-btn" type="button" id="batch-debug-export-btn" ${bulkDisabled}
-            title="Temporary — HF + OHF + MB IC/TLD + 1×3P + debug.json per selected campaign">Debug sample zip</button>
+            title="Temporary — HF + OHF + AM IC/TLD + 1×3P + debug.json per selected campaign">Debug sample zip</button>
           ${selCount ? `<button class="btn" type="button" id="batch-clear-sel-btn">Clear selection</button>` : ''}
         </div>
 

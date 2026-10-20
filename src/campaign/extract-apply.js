@@ -3,7 +3,7 @@
 // Shared post-extraction pipeline — used by the UI upload flow, batch CLI,
 // and /api/batch-word-docs so every path lands the same cleaned campaign fields.
 
-import { stripPsPrefix, normalizeGreetingFallback, stripGreetingSignaturePs } from './render.js';
+import { stripPsPrefix, normalizeGreetingFallback, stripGreetingSignaturePs } from './greeting.js';
 import { CLIENTS } from '../hub/clients.js';
 import { findButtonCandidates } from './button-stamp.js';
 import { inferCampaignLayout, applyLayoutType } from './batch-apply.js';

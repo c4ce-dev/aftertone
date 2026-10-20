@@ -5,7 +5,7 @@
 //
 //   • Static donate pages (`/donate`, secure.anedot.com/...) — these would
 //     ship to recipients without UTM tracking, without per-list rewrites
-//     (no `lg-omg-` prefix, no `-mb-{3p_code}` suffix), and without amount
+//     (no `lg-omg-` prefix, no `-am-{3p_code}` suffix), and without amount
 //     control. Convert them to `xlinkx` (or `xlinkNx` if an amount is in
 //     the source URL) so push.js can wire the right link at send time.
 //

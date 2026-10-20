@@ -6,25 +6,31 @@
 // takes both the campaign's default amount AND its recurring flag.
 
 import { isXlinkHref, xlinkHref } from './xlink-utils.js';
+import {
+  PLACEHOLDER_GRAPHIC_URL,
+  PLACEHOLDER_VIDEO_GRAPHIC_URL,
+} from '../hub/clients.js';
 
 const PLACEHOLDER_URLS = new Set([
-  'http://eimagesrv.wpengine.com/email/placeholder.png',
-  'http://eimagesrv.wpengine.com/email/placeholder_video.png',
+  PLACEHOLDER_GRAPHIC_URL,
+  PLACEHOLDER_VIDEO_GRAPHIC_URL,
 ]);
 
 export function isPlaceholderGraphicUrl(url) {
   const v = String(url || '').trim();
-  return !v || PLACEHOLDER_URLS.has(v) || /\/placeholder(?:_video)?\.png$/i.test(v);
+  if (!v) return true;
+  if (PLACEHOLDER_URLS.has(v)) return true;
+  return /placehold\.co\//i.test(v);
 }
 
 
-/** href points at an image file / CDN asset, not a donate page. */
+/** href points at an image file / CDN asset, not a landing page. */
 function isImageLikeHref(href) {
   const h = String(href || '').trim();
   if (!h || h === '#') return true;
   if (isXlinkHref(h)) return false;
   if (/\.(png|jpe?g|gif|webp|svg)(\?|$)/i.test(h)) return true;
-  if (/eimagesrv|wpengine|\/email\//i.test(h) && !/anedot|winred|revv|donate/i.test(h)) return true;
+  if (/placehold\.co|images\.unsplash\.com|picsum\.photos|upload\.wikimedia\.org/i.test(h)) return true;
   return false;
 }
 
@@ -47,9 +53,11 @@ function setAnchorHref(attrs, href) {
 }
 
 /** Fix / wrap donate <a> around Donation Page & roadblock images. */
-export function repairGraphicAnchors(bodyHtml, { amount = null, recurring = false } = {}) {
+export function repairGraphicAnchors(bodyHtml, { amount = null, recurring = false, ctaType = 'stream' } = {}) {
   if (!bodyHtml) return '';
-  const donateHref = xlinkHref(amount, recurring);
+  void amount;
+  void recurring;
+  const donateHref = xlinkHref(ctaType);
   let out = bodyHtml;
 
   out = out.replace(

@@ -6,7 +6,7 @@
 // schema and writes back via the helpers exported here.
 //
 // Key principles:
-//   - Source × destination is the truth. Labels (HF/OHF/MB/3P) are derived.
+//   - Source × destination is the truth. Labels (HF/AM/3P) are derived.
 //   - Anything goes anywhere. Crossover combos are flagged but allowed.
 //   - Variant overrides: edit one variant without touching the others.
 //   - Phase state lives on the campaign and powers the progress sheet.
@@ -58,28 +58,22 @@ export function createCampaign({ slug, sourceId, sourceKind, type = 'video' }) {
     base: {
       subjects: [], // [{ id, text, source: 'extracted'|'user' }]
       defaultSubjectId: null,
-      greeting: 'Friend', // FName fallback (e.g. "Friend", "Patriot")
+      greeting: 'Friend',
       bodyHtml: '',
       psHtml: '',
-      links: [], // [{ id, text, url, amount, type }]
+      links: [], // [{ id, text, url, type: 'stream'|'tickets'|... }]
       previewText: '',
-      // Was hardcoded to 35 regardless of client — every CLIENTS entry's own
-      // defaultDonationAmount field was dead weight, unread by anything.
-      // Falls back to 35 only if the client itself doesn't specify one.
-      defaultDonationAmount: CLIENTS[sourceId]?.defaultDonationAmount ?? 35, // 25, 35, or custom
-      // Monthly ask. Drives every AUTO-generated donate link (header logo,
-      // sidebar/roadblock graphic, sponsor bar, metallic footer) — the ones
-      // with no hand-authored token. Body CTAs stay per-token: write
-      // xlink25xrecurring to make one specific CTA monthly.
-      defaultDonationRecurring: false,
+      primaryCta: 'stream',
     },
 
-    // LP-specific config (set in QA1, used by Step 4)
     lpConfig: {
-      listCodes: [], // ['HF', 'MB', ...] — see getAvailableListCodes
-      youtubeUrl: '', // required if type === 'video'
-      headlineOverride: '', // override page default
-      subheadOverride: '', // gray italic line below headline
+      listCodes: [], // ['HF', 'AM']
+      youtubeUrl: '',
+      headlineOverride: '',
+      subheadOverride: '',
+      supportingCopy: '',
+      ctaLabel: '',
+      ctaUrl: '',
     },
 
     // Per-variant overrides + approval state
@@ -94,7 +88,7 @@ export function createCampaign({ slug, sourceId, sourceKind, type = 'video' }) {
       altText: '',
       uploadedAt: null,
       isPlaceholder: false,
-      // Hero-led: ftpUrl becomes a donate-linked masthead above the client
+      // Hero-led: ftpUrl becomes a CTA-linked masthead above the client
       // logo (both still above the greeting), instead of sitting as a body
       // row. Header-level choice — independent of sidebar vs roadblock body
       // layout. See renderHeroHeader in src/campaign/render.js.
@@ -119,7 +113,7 @@ export function createCampaign({ slug, sourceId, sourceKind, type = 'video' }) {
 
     // 3P export state (Phase 5, post-approval)
     threeP: {
-      codesEnabled: [], // ['AV', 'BM', ...]
+      codesEnabled: [], // ['PITCH', 'TAPE', ...]
       codeStatus: {}, // { AV: 'success'|'error'|'pending' }
       vendorEmail: { subject: '', previewText: '', body: '' },
       sentAt: null, // null until vendor emails actually fire
@@ -134,7 +128,41 @@ export function createCampaign({ slug, sourceId, sourceKind, type = 'video' }) {
     createdAt: now,
     updatedAt: now,
     sentAt: null,
+    completedAt: null,
+
+    // Destinations this creative was written for. Not approval — that happens
+    // when the campaign is marked completed.
+    writtenFor: { HF: false, AM: false, '3P': false },
   };
+}
+
+export const WORK_LANES = ['HF', 'AM', '3P'];
+
+export function ensureWrittenFor(campaign) {
+  if (!campaign.writtenFor) {
+    campaign.writtenFor = {
+      HF: !!campaign.variants?.HF?.approved,
+      AM: !!campaign.variants?.AM?.approved,
+      '3P': !!campaign.threeP?.sentAt,
+    };
+  }
+  for (const code of WORK_LANES) {
+    if (campaign.writtenFor[code] == null) campaign.writtenFor[code] = false;
+  }
+  return campaign.writtenFor;
+}
+
+export function isWrittenFor(campaign, code) {
+  return !!ensureWrittenFor(campaign)[code];
+}
+
+export function setWrittenFor(campaign, code, on) {
+  ensureWrittenFor(campaign)[code] = !!on;
+  campaign.updatedAt = new Date().toISOString();
+}
+
+export function toggleWrittenFor(campaign, code) {
+  setWrittenFor(campaign, code, !isWrittenFor(campaign, code));
 }
 
 // ──────────────────────────────────────────────────────────────────────────
@@ -142,13 +170,9 @@ export function createCampaign({ slug, sourceId, sourceKind, type = 'video' }) {
 // ──────────────────────────────────────────────────────────────────────────
 
 /**
- * Derive the routing label (HF/OHF/MB/3P/crossover) from a source + destination.
- * Labels are NEVER stored on the campaign — always computed.
+ * Derive HF / AM / 3P / crossover. Labels are NEVER stored on the campaign.
  *
- * @param {string} sourceId    — client or broker id
- * @param {'client'|'broker'} sourceKind
- * @param {string} destId      — list id
- * @returns {'HF'|'OHF'|'MB'|'3P'|'crossover'}
+ * @returns {'HF'|'AM'|'3P'|'crossover'}
  */
 export function labelFor(sourceId, sourceKind, destId) {
   const dest = LISTS[destId];
@@ -158,15 +182,12 @@ export function labelFor(sourceId, sourceKind, destId) {
   const isHouse = dest.kind === 'house';
 
   if (isClientSource && isHouse) {
-    // Client creative → house list
-    if (dest.owner === sourceId) return 'HF'; // own house
-    // OHF is reserved for LG-OMG → OMG only.
-    if (sourceId === 'lg_omg' && dest.owner === 'omg') return 'OHF';
-    return 'crossover'; // any other client→other-house pair
+    if (dest.owner === sourceId) return 'HF';
+    return 'crossover';
   }
-  if (isClientSource && !isHouse) return 'MB'; // client → prospect (sponsored MB)
-  if (!isClientSource && !isHouse) return '3P'; // broker → prospect
-  if (!isClientSource && isHouse) return 'crossover'; // broker → house (rare)
+  if (isClientSource && !isHouse) return 'AM';
+  if (!isClientSource && !isHouse) return '3P';
+  if (!isClientSource && isHouse) return 'crossover';
 
   return 'crossover';
 }
@@ -175,46 +196,53 @@ export function labelFor(sourceId, sourceKind, destId) {
 // Available list codes per source — enforces LG-OMG-only OHF rule
 // ──────────────────────────────────────────────────────────────────────────
 
-/**
- * Returns which list-code variants a client can target on the LP automator.
- *
- * - All clients: HF (own house), MB (sponsored prospect)
- * - LG-OMG only: HF, OHF (= OMG's house file), MB
- * - 3P codes (AV, BM, BMD, etc.) are NOT in this list — they live in the
- *   threeP block and are populated post-approval by the 3P export flow.
- *
- * @param {string} clientId
- * @returns {string[]}
- */
-export function getAvailableListCodes(clientId) {
-  const codes = ['HF', 'MB'];
-  if (clientId === 'lg_omg') {
-    // OHF = O'Keefe House File. Only LG-OMG sends to OMG's housefile
-    // as a cross-promote variant. Position OHF between HF and MB for
-    // logical grouping in pickers.
-    codes.splice(1, 0, 'OHF');
-  }
-  return codes;
+/** HF (own house) + AM (Aftertone prospect lists). 3P codes live on threeP. */
+export function getAvailableListCodes(_clientId) {
+  return ['HF', 'AM'];
 }
 
 /**
- * The full set of 3P vendor codes used by the 3P export flow.
- * These are NOT campaign list codes — they're per-vendor LP+SMS slots
- * that get generated AFTER main flight approval.
+ * Move a campaign onto another artist. Render reads CLIENTS[sourceId] for
+ * logo, signature, buttons, footer, house list — so swapping the id swaps
+ * branding. Per-campaign signature overrides are cleared so they don't keep
+ * the previous artist's name/signoff.
  */
+export function applySourceClient(campaign, sourceId) {
+  if (!campaign) throw new Error('applySourceClient: campaign required');
+  const next = CLIENTS[sourceId];
+  if (!next) {
+    throw new Error(`applySourceClient: unknown sourceId "${sourceId}"`);
+  }
+  const prev = CLIENTS[campaign.sourceId];
+  campaign.sourceId = sourceId;
+  campaign.sourceKind = 'client';
+  campaign.base = campaign.base || {};
+  campaign.base.signatureOverride = {};
+  if (prev?.linkColor && next.linkColor && prev.linkColor !== next.linkColor) {
+    const swapColor = (html) => String(html || '').split(prev.linkColor).join(next.linkColor);
+    campaign.base.bodyHtml = swapColor(campaign.base.bodyHtml);
+    campaign.base.psHtml = swapColor(campaign.base.psHtml);
+  }
+  campaign.lpConfig = campaign.lpConfig || {};
+  campaign.lpConfig.listCodes = getAvailableListCodes(sourceId);
+  ensureVariant(campaign, 'HF');
+  ensureVariant(campaign, 'AM');
+  if (campaign.variants?.OHF && !getAvailableListCodes(sourceId).includes('OHF')) {
+    delete campaign.variants.OHF;
+  }
+  campaign.updatedAt = new Date().toISOString();
+  return campaign;
+}
+
+export const CTA_TYPES = ['stream', 'tickets', 'merch', 'presave', 'watch', 'follow'];
+
 export const THREE_P_CODES = [
-  'BM',
-  'BMD',
-  'BWL',
-  'DPLOY',
-  'EM',
-  'HFS',
-  'MHM',
-  'OM',
-  'OP',
-  'POPA',
-  'RFS',
-  'RMET',
+  'PITCH',
+  'TAPE',
+  'NOISE',
+  'CLUB',
+  'WIRE',
+  'ROOM',
 ];
 
 // ──────────────────────────────────────────────────────────────────────────
@@ -225,7 +253,7 @@ export const THREE_P_CODES = [
  * Initialize a variant slot on a campaign. Idempotent.
  *
  * @param {object} campaign
- * @param {'HF'|'OHF'|'MB'|'3P'} variantKey
+ * @param {'HF'|'AM'|'3P'} variantKey
  */
 export function ensureVariant(campaign, variantKey) {
   if (!campaign.variants[variantKey]) {
@@ -304,8 +332,7 @@ export function defaultPhaseState() {
 
       // Phase 2 — Assets parallel
       lp_hf: { done: false },
-      lp_ohf: { done: false },
-      lp_mb: { done: false },
+      lp_am: { done: false },
       caption: { done: false },
       photoshop: { done: false },
       ftp_upload: { done: false },

@@ -1,6 +1,9 @@
 import http from 'http';
 import fs from 'fs';
 import path from 'path';
+import { execFileSync } from 'child_process';
+import readline from 'readline/promises';
+import { stdin as input, stdout as output } from 'process';
 import { fileURLToPath, pathToFileURL } from 'url';
 
 try {
@@ -92,8 +95,23 @@ async function handleApi(req, res, pathname) {
 // ──────────────────────────────────────────────────────────────────────────
 
 const liveReloadClients = new Set();
+let lastBroadcastAt = 0;
+const watchStartedAt = Date.now();
+const recentBroadcasts = [];
+let liveReloadMuted = false;
 
 function broadcastReload() {
+  if (liveReloadMuted) return;
+  const now = Date.now();
+  if (now - lastBroadcastAt < 5000) return;
+  recentBroadcasts.push(now);
+  while (recentBroadcasts.length && now - recentBroadcasts[0] > 20000) recentBroadcasts.shift();
+  if (recentBroadcasts.length >= 4) {
+    liveReloadMuted = true;
+    console.warn('[livereload] muted — too many change events (iCloud/FSEvents). Restart the server to re-enable.');
+    return;
+  }
+  lastBroadcastAt = now;
   for (const res of liveReloadClients) {
     try { res.write('event: reload\ndata: 1\n\n'); } catch { /* client gone */ }
   }
@@ -101,30 +119,61 @@ function broadcastReload() {
 
 (function watchForChanges() {
   let timer = null;
-  const ping = () => {
+  const lastStamp = new Map();
+  const ping = (filename) => {
+    // macOS FSEvents (especially under Documents/iCloud) fires empty-name
+    // chatter constantly. Reloading on those blanks made the UI blink.
+    if (Date.now() - watchStartedAt < 4000) return;
+    if (!filename || !/\.(js|css|html)$/i.test(filename)) return;
+    if (/(^|[/\\])(node_modules|\.git)[/\\]/.test(filename)) return;
+    const full = path.isAbsolute(filename)
+      ? filename
+      : path.join(__dirname, 'src', filename);
+    let st;
+    try { st = fs.statSync(full); } catch {
+      try { st = fs.statSync(path.join(__dirname, filename)); } catch { return; }
+    }
+    const stamp = `${st.mtimeMs}:${st.size}`;
+    if (lastStamp.get(full) === stamp) return;
+    lastStamp.set(full, stamp);
     clearTimeout(timer);
-    timer = setTimeout(broadcastReload, 120); // debounce editor-save bursts
+    timer = setTimeout(broadcastReload, 800);
   };
   const watch = (target, opts) => {
     try {
-      fs.watch(path.join(__dirname, target), opts, ping);
+      fs.watch(path.join(__dirname, target), opts, (_event, filename) => ping(filename || ''));
     } catch (err) {
       console.warn(`[livereload] could not watch ${target}:`, err.message);
     }
   };
-  watch('src', { recursive: true }); // all front-end modules
-  watch('index.html', {});           // the app shell
+  watch('src', { recursive: true });
+  watch('index.html', {});
 })();
 
 const LIVE_RELOAD_SNIPPET = `
 <script>
 (function () {
   if (!window.EventSource) return;
-  var es = new EventSource('/__livereload');
-  es.addEventListener('reload', function () {
+  var pending = false;
+  function isTyping() {
+    var el = document.activeElement;
+    if (!el || el === document.body || el === document.documentElement) return false;
+    var tag = (el.tagName || '').toLowerCase();
+    if (tag === 'input' || tag === 'textarea' || tag === 'select') return true;
+    if (el.isContentEditable) return true;
+    return false;
+  }
+  function go() {
+    sessionStorage.setItem('__lr_at', String(Date.now()));
+    location.reload();
+  }
+  function tryReload() {
+    var last = Number(sessionStorage.getItem('__lr_at') || 0);
+    if (Date.now() - last < 4000) return;
+    if (isTyping()) { pending = true; return; }
     var unsaved = false;
     try { unsaved = typeof window.__signalHasUnsavedChanges === 'function' && window.__signalHasUnsavedChanges(); } catch (e) {}
-    if (!unsaved) { location.reload(); return; }
+    if (!unsaved) { go(); return; }
     if (document.getElementById('__lr_modal')) return;
     var ov = document.createElement('div');
     ov.id = '__lr_modal';
@@ -140,7 +189,13 @@ const LIVE_RELOAD_SNIPPET = `
       '</div>';
     document.body.appendChild(ov);
     document.getElementById('__lr_reload').onclick = function () { location.reload(); };
-    document.getElementById('__lr_keep').onclick = function () { ov.remove(); };
+    document.getElementById('__lr_keep').onclick = function () { pending = false; ov.remove(); };
+  }
+  var es = new EventSource('/__livereload');
+  es.addEventListener('reload', tryReload);
+  document.addEventListener('focusout', function () {
+    if (!pending) return;
+    setTimeout(function () { if (pending && !isTyping()) { pending = false; tryReload(); } }, 400);
   });
 })();
 </script>`;
@@ -181,8 +236,9 @@ const server = http.createServer(async (req, res) => {
     }
     const ext = path.extname(full).toLowerCase();
     let content = fs.readFileSync(full);
-    // Inject the live-reload client into the app shell so edits auto-refresh.
-    if (ext === '.html') {
+    // Inject the live-reload client into the app shell only — not into
+    // downloaded campaign HTML or other .html files.
+    if (ext === '.html' && path.basename(full) === 'index.html') {
       const html = content.toString('utf8');
       content = html.includes('</body>')
         ? html.replace('</body>', `${LIVE_RELOAD_SNIPPET}\n</body>`)
@@ -210,7 +266,93 @@ server.requestTimeout = 15 * 60 * 1000; // 15 min — long enough for a full dro
 server.keepAliveTimeout = 61 * 1000;    // idle keep-alive sockets
 server.headersTimeout = 66 * 1000;      // must exceed keepAliveTimeout
 
-server.listen(PORT, () => {
-  console.log(`MB_End_Game running on http://localhost:${PORT}`);
+function pidsOnPort(port) {
+  try {
+    const out = execFileSync(
+      'lsof',
+      ['-nP', `-iTCP:${port}`, '-sTCP:LISTEN', '-t'],
+      { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] },
+    );
+    return [...new Set(out.trim().split(/\s+/).map(Number).filter((n) => n > 0 && n !== process.pid))];
+  } catch {
+    return [];
+  }
+}
+
+async function confirmKill(pids) {
+  const list = pids.join(', ');
+  if (!input.isTTY) {
+    console.error(`Port ${PORT} is in use by pid ${list}.`);
+    console.error(`Re-run in a terminal to confirm, or: kill ${list}`);
+    return false;
+  }
+  const rl = readline.createInterface({ input, output });
+  try {
+    const answer = await rl.question(`Port ${PORT} is already in use by pid ${list}. Kill it? [y/N] `);
+    return /^\s*y(es)?\s*$/i.test(answer);
+  } finally {
+    rl.close();
+  }
+}
+
+function killPids(pids, signal) {
+  for (const pid of pids) {
+    try { process.kill(pid, signal); } catch { /* already gone */ }
+  }
+}
+
+async function waitForPortFree(ms = 1500) {
+  const start = Date.now();
+  while (Date.now() - start < ms) {
+    if (pidsOnPort(PORT).length === 0) return true;
+    await new Promise((r) => setTimeout(r, 80));
+  }
+  return pidsOnPort(PORT).length === 0;
+}
+
+async function startListening() {
+  let pids = pidsOnPort(PORT);
+  if (pids.length) {
+    const ok = await confirmKill(pids);
+    if (!ok) {
+      console.error('Not started.');
+      process.exit(1);
+    }
+    killPids(pids, 'SIGTERM');
+    if (!(await waitForPortFree())) {
+      killPids(pidsOnPort(PORT), 'SIGKILL');
+      await waitForPortFree(800);
+    }
+  }
+
+  await new Promise((resolve, reject) => {
+    const onError = async (err) => {
+      if (err.code !== 'EADDRINUSE') {
+        reject(err);
+        return;
+      }
+      const raced = pidsOnPort(PORT);
+      const ok = raced.length ? await confirmKill(raced) : false;
+      if (!ok) {
+        reject(err);
+        return;
+      }
+      killPids(raced, 'SIGKILL');
+      await waitForPortFree(800);
+      server.listen(PORT, resolve);
+    };
+    server.once('error', onError);
+    server.listen(PORT, () => {
+      server.removeListener('error', onError);
+      resolve();
+    });
+  });
+
+  console.log(`Aftertone running on http://localhost:${PORT}`);
+}
+
+startListening().catch((err) => {
+  console.error(err.message || err);
+  process.exit(1);
 });
 

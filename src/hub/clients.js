@@ -1,324 +1,231 @@
-// src/hub/clients.js
-//
-// Client registry — single source of truth for the Media Bridge clients.
-// Each entry is the canonical record referenced by campaign.sourceId.
-//
-// Adding a new client = add an entry here. Nothing else in the app should
-// hardcode client info — every other module reads from this registry.
-//
-// Keys are the UTM slugs used in campaign generated slugs and the home
-// "Start new campaign" client picker chips.
+// Artist roster — Aftertone Media clients. Each artist owns a house file.
+// Adding an artist = add an entry here. Nothing else should hardcode names.
 
-// Liberty Guard's mailing address. Shared by `lg` and `lg_omg` (both mail as
-// Liberty Guard) and by LG_HOUSE_FOOTER_HTML below — one constant so the
-// address can never again be right in one copy and stale in another.
-const LG_FOOTER_ADDRESS =
-  '&copy; 2026 Liberty Guard, Inc.<br>2120 Powers Ferry Road, Suite 125<br>Atlanta, GA 30339';
+export const PLACEHOLDER_GRAPHIC_URL =
+  'https://placehold.co/321x400/1a1a1a/ffffff.png?text=Sidebar';
+export const PLACEHOLDER_VIDEO_GRAPHIC_URL =
+  'https://placehold.co/600x338/1a1a1a/ffffff.png?text=Roadblock';
 
-/** IC-style house mailing footer (white band, hr, Sendy merge tags). */
-const LG_HOUSE_FOOTER_HTML =
-  '<table align="center" border="0" cellpadding="0" cellspacing="0" style="border-collapse:collapse;width:100%;" width="100%"><tbody>' +
-  '<tr><td style="padding:20px;font-family:\'Helvetica Neue\',Helvetica,Arial,sans-serif;background-color:#ffffff;font-size:12px;line-height:23px;color:#000000;text-align:left;">' +
-  '<center><hr><br>' +
-  `${LG_FOOTER_ADDRESS}<br><br>` +
-  '<strong>To opt-out of marketing emails like these, please unsubscribe below.</strong><br>' +
-  '<a href="[unsubscribe]" style="text-decoration:underline;color:#4230fe;">Unsubscribe</a><br>' +
-  '<a href="[webversion]" style="text-decoration:underline;color:#4230fe;">View Web Version</a>' +
-  '</center></td></tr></tbody></table>';
+// Public Unsplash photos (Unsplash License) — paste/apply as a demo graphic.
+// Not treated as “empty placeholder”; they render in the email like a real upload.
+export const EXAMPLE_GRAPHIC_URL =
+  'https://images.unsplash.com/photo-1511671782779-c97d3d27a1d4?auto=format&fit=crop&w=321&h=400&q=80';
+export const EXAMPLE_VIDEO_GRAPHIC_URL =
+  'https://images.unsplash.com/photo-1470229722913-7c0e2dbbafd3?auto=format&fit=crop&w=600&h=338&q=80';
+
+function escapeFooter(s) {
+  return String(s ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
+
+/** Postal block: organization, address lines, city. Never a "c/o Aftertone Media" line. */
+export function mailingAddressLines(organization, city, addressLine1, addressLine2) {
+  const org = String(organization || 'Aftertone Media').trim() || 'Aftertone Media';
+  const loc = String(city || 'New York, NY 10013').trim() || 'New York, NY 10013';
+  const line1 = addressLine1 === undefined ? 'PO Box 2046' : String(addressLine1 || '').trim();
+  const line2 = String(addressLine2 || '').trim();
+  return [org, line1, line2, loc].filter(Boolean);
+}
+
+export function normalizeHexColor(value, fallback = '#6b4e9b') {
+  const raw = String(value || '').trim();
+  if (/^#[0-9a-fA-F]{6}$/.test(raw)) return `#${raw.slice(1).toLowerCase()}`;
+  if (/^[0-9a-fA-F]{6}$/.test(raw)) return `#${raw.toLowerCase()}`;
+  if (/^#[0-9a-fA-F]{3}$/.test(raw)) {
+    return `#${raw[1]}${raw[1]}${raw[2]}${raw[2]}${raw[3]}${raw[3]}`.toLowerCase();
+  }
+  if (/^[0-9a-fA-F]{3}$/.test(raw)) {
+    return `#${raw[0]}${raw[0]}${raw[1]}${raw[1]}${raw[2]}${raw[2]}`.toLowerCase();
+  }
+  return fallback;
+}
+
+export function defaultClientUrl(id, domain) {
+  const host = String(domain || `${id || 'artist'}.aftertone.demo`)
+    .replace(/^https?:\/\//i, '')
+    .replace(/\/+$/, '');
+  return `https://${host}`;
+}
+
+export function resolveClientUrl(client) {
+  const direct = String(client?.url || client?.website || '').trim();
+  if (/^https?:\/\//i.test(direct)) return direct;
+  if (client?.domain || client?.id) return defaultClientUrl(client.id, client.domain);
+  return '';
+}
+
+export function mailingFooterIsComplete(html) {
+  const s = String(html || '');
+  return /(?:&copy;|©)\s*2026/.test(s) && /\[unsubscribe\]/.test(s) && /\[webversion\]/.test(s);
+}
+
+/** Rebuild derived mailing chrome after overrides / extraClients hydrate. */
+export function rebuildHouseFooterHtml(rec) {
+  if (!rec) return rec;
+  rec.houseFooterHtml = buildMailingFooterHtml({
+    organization: rec.displayName,
+    addressLines: mailingAddressLines(rec.displayName, rec.city, rec.addressLine1, rec.addressLine2),
+    linkColor: rec.brandColor || rec.linkColor || '#111111',
+  });
+  rec.footerAddress = `&copy; 2026 ${rec.displayName}<br>${rec.city || ''}`.replace(/<br>$/, '');
+  return rec;
+}
+
+/**
+ * CAN-SPAM-style mailing footer for house and prospect sends.
+ * Merge tags stay Sendy-shaped: [unsubscribe] and [webversion].
+ *
+ * Order: copyright → address → subscription notice → View in browser → Unsubscribe.
+ */
+export function buildMailingFooterHtml({
+  organization,
+  addressLines = [],
+  notice = '',
+  linkColor = '#111111',
+  background = '#f4f4f4',
+  color = '#333333',
+} = {}) {
+  const org = escapeFooter(organization || 'Aftertone Media');
+  const href = (c) => `style="font-weight:700;text-decoration:underline;color:${c};"`;
+  const lines = (addressLines || []).map((l) => String(l || '').trim()).filter(Boolean).map(escapeFooter);
+  const address = lines.length ? `${lines.join('<br>')}` : '';
+  const noticeHtml = notice
+    ? `<div style="margin:10px 0 0;font-size:11px;line-height:16px;color:${color};opacity:0.85;">${escapeFooter(notice)}</div>`
+    : '';
+  return (
+    '<table align="center" border="0" cellpadding="0" cellspacing="0" role="presentation" width="100%" style="border-collapse:collapse;width:100%;background:' + background + ';">' +
+      '<tbody><tr><td align="center" style="padding:22px 20px 24px;font-family:Helvetica,Arial,sans-serif;font-size:12px;line-height:20px;color:' + color + ';text-align:center;">' +
+        '<div style="margin:0 0 10px;">&copy; 2026 ' + org + ' · Aftertone Media</div>' +
+        (address ? `<div style="margin:0 0 16px;">${address}</div>` : '') +
+        '<div style="margin:0 0 10px;">You\'re receiving this because you subscribed to ' + org + ' updates from Aftertone Media.</div>' +
+        noticeHtml +
+        '<div style="margin:12px 0 8px;"><a href="[webversion]" ' + href(linkColor) + '>View in browser</a></div>' +
+        '<div style="margin:0;"><strong><a href="[unsubscribe]" ' + href(linkColor) + '>Unsubscribe</a></strong></div>' +
+      '</td></tr></tbody>' +
+    '</table>'
+  );
+}
+
+export const UNSUBSCRIBE_FOOTER_HTML = buildMailingFooterHtml({
+  organization: 'Aftertone Media',
+  addressLines: mailingAddressLines('Aftertone Media', 'New York, NY 10013'),
+});
+
+export function artist({
+  id, displayName, shortName, brandColor, senderName, signoffGreeting,
+  city, addressLine1 = 'PO Box 2046', addressLine2 = '', coverPath = '', url,
+}) {
+  const color = normalizeHexColor(brandColor);
+  const domain = `${id}.aftertone.demo`;
+  const mailingLines = mailingAddressLines(displayName, city, addressLine1, addressLine2);
+  return {
+    id,
+    displayName,
+    shortName,
+    brandColor: color,
+    domain,
+    url: String(url || '').trim() || defaultClientUrl(id, domain),
+    senderName,
+    senderTitle: 'Artist',
+    signatureLine1: displayName,
+    signatureLine2: 'Aftertone Media',
+    signoffGreeting,
+    platforms: ['sendy'],
+    houseListId: `${id}_hf`,
+    logoPath: `https://placehold.co/400x120/${color.replace('#', '')}/ffffff.png?text=${encodeURIComponent(shortName)}`,
+    logoWidth: '240',
+    signaturePath: `https://placehold.co/180x60/eeeeee/111111.png?text=sig`,
+    sigImageWidthPct: 32,
+    city,
+    addressLine1,
+    addressLine2,
+    footerAddress: `&copy; 2026 ${displayName}<br>${city}`,
+    houseFooterHtml: buildMailingFooterHtml({
+      organization: displayName,
+      addressLines: mailingLines,
+      linkColor: color,
+    }),
+    buttonColor: color,
+    buttonTextColor: '#ffffff',
+    linkColor: color,
+    requiresBoxDisclaimer: false,
+    coverPath,
+  };
+}
 
 export const CLIENTS = {
-  omg: {
-    id: 'omg',
-    displayName: "O'Keefe Media Group",
-    shortName: 'OMG',
-    brandColor: '#000000',
-    brandColorAccent: '#ff6600',
-    domain: 'omg.org',
-    senderName: "James O'Keefe",
-    senderTitle: 'Founder and CEO',
-    signatureLine1: "Founder, O'Keefe Media Group",
-    signatureLine2: '',
-    signoffGreeting: 'In Truth',
-    defaultDonationAmount: 35,
-    platforms: ['sendy', 'mautic'],
-    houseListId: 'omg_hf',
-    // Real CDN assets — match the URLs used in mb-cursor's client-hub.js
-    logoPath: 'https://eimagesrv.com/email/omg/omg-shadow-header-400px.png',
-    logoWidth: '276',
-    signaturePath: 'https://eimagesrv.com/email/omg/okeefesignature.png',
-    sigImageWidthPct: 38,
-    // Branded metallic footer image — sits ABOVE the address footer for HF sends
-    metallicFooterImg: 'https://eimagesrv.com/email/omg/omg-metallic-footer.jpg',
-    footerAddress: "&copy; 2026 Transparency 1<br>PO Box 2945, 640 Clematis Street<br>West Palm Beach, FL 33401",
-    // Full client-house footer (used for HF / OHF) — dark background, white text, unsub
-    houseFooterHtml:
-      '<table align="center" border="0" cellpadding="0" cellspacing="0" style="border-collapse:collapse;width:100%;" width="100%"><tbody>' +
-      '<tr><td style="padding:20px;font-family:\'Helvetica Neue\',Helvetica,Arial,sans-serif;background-color:#292c34;font-size:14px;line-height:23px;color:#ffffff;text-align:center;">' +
-      '&copy; 2026 Transparency 1<br>PO Box 2945, 640 Clematis Street<br>West Palm Beach, FL 33401<br><br>' +
-      '<a href="[unsubscribe]" style="text-decoration:underline;color:#ffffff;">Unsubscribe</a><br>' +
-      '<a href="[webversion]" style="text-decoration:underline;color:#ffffff;">View Web Version</a>' +
-      '</td></tr></tbody></table>',
-    requiresBoxDisclaimer: false,
-    tagline: 'investigative storytelling · rapid reveals',
-  },
-
-  alf: {
-    id: 'alf',
-    displayName: 'American Liberty Fund',
-    shortName: 'ALF',
-    brandColor: '#d04500',
-    domain: 'americanlibertyfund.com',
-    senderName: 'Shane Cory',
-    senderTitle: 'Founder and President',
-    signoffGreeting: 'With Respect and Gratitude',
-    defaultDonationAmount: 35,
-    platforms: ['sendy'],
-    houseListId: 'alf_hf',
-    logoPath: 'https://eimagesrv.com/email/alf/ALF-Log-Ret.gif',
-    logoWidth: '40%',
-    signaturePath: 'https://eimagesrv.com/email/alf/sc-sig.png',
-    sigImageWidthPct: 25,
-    footerAddress:
-      '&copy; 2026 American Liberty Fund<br>11300 Astarita Ave<br>Partlow, VA 22534',
-    requiresBoxDisclaimer: true,
-    tagline: 'grassroots patriot donors',
-  },
-
-  lg: {
-    id: 'lg',
-    displayName: 'Liberty Guard',
-    shortName: 'LG',
-    brandColor: '#3aa9e8',
-    domain: 'libertyguard.com',
-    senderName: 'Bob Barr',
-    senderTitle: 'Chairman',
-    signoffGreeting: 'For Liberty',
-    defaultDonationAmount: 35,
-    platforms: ['sendy'],
-    houseListId: 'lg_hf',
-    logoPath:
-      'https://files.anedot.com/account_images/ffd1d648-9dbd-4c3c-af55-20015cb0b167/file/5328a370-562e-410a-8860-e90997728bcd.png',
-    logoWidth: '70%',
-    signaturePath: 'https://eimagesrv.com/email/omg/okeefesignature.png',
-    sigImageWidthPct: 38,
-    footerAddress: LG_FOOTER_ADDRESS,
-    houseFooterHtml: LG_HOUSE_FOOTER_HTML,
-    requiresBoxDisclaimer: false,
-    tagline: 'liberties · watchdog content',
-  },
-
-  mfa: {
-    id: 'mfa',
-    displayName: 'Moms for America',
-    shortName: 'MFA',
-    brandColor: '#6a3a9c',
-    domain: 'momsforamerica.us',
-    senderName: 'Kimberly Fletcher',
-    senderTitle: 'President',
-    signoffGreeting: 'For Faith, Family, and Freedom',
-    defaultDonationAmount: 35,
-    platforms: ['sendy'],
-    houseListId: 'mfa_hf',
-    logoPath: 'http://eimagesrv.wpengine.com/email/mfa/mfa-logo-long.png',
-    logoWidth: '276',
-    signaturePath: '',
-    sigImageWidthPct: 35,
-    footerAddress: '&copy; 2026 Moms for America<br>1440 State Highway 248 Ste Q304<br>Branson, MO 65616',
-    requiresBoxDisclaimer: false,
-    tagline: 'faith · family · freedom',
-  },
-
-  ll: {
-    id: 'll',
-    displayName: 'Loomered',
-    shortName: 'LL',
-    brandColor: '#cc0000',
-    domain: 'loomered.com',
-    senderName: 'Laura Loomer',
-    senderTitle: 'Founder',
-    signoffGreeting: 'With Vigilance',
-    defaultDonationAmount: 35,
-    platforms: ['sendy'],
-    houseListId: 'll_hf',
-    logoPath: 'https://eimagesrv.com/email/loomer/Loomered-ht-logo.png',
-    logoWidth: '70%',
-    signaturePath: 'https://eimagesrv.com/email/loomer/Loomer-Sig.jpg',
-    sigImageWidthPct: 40,
-    footerAddress: '&copy; 2026 Loomered',
-    requiresBoxDisclaimer: false,
-    tagline: 'breaking scoops · heat',
-  },
-
-  lg_omg: {
-    id: 'lg_omg',
-    displayName: 'Liberty Guard — OMG',
-    shortName: 'LG-OMG',
-    brandColor: '#5cc1f5',
-    domain: 'libertyguard.com',
-    senderName: "James O'Keefe",
-    senderTitle: "Founder and CEO, O'Keefe Media Group", // legacy single-line; new code uses signatureLine1/2
-    signatureLine1: 'Founder and CEO',
-    signatureLine2: "O'Keefe Media Group",
-    signoffGreeting: 'For Liberty',
-    defaultDonationAmount: 35,
-    platforms: ['sendy'],
-    houseListId: 'lg_omg_hf',
-    // LG-OMG is the only client that uses OHF (O'Keefe House File =
-    // OMG's housefile). Joint creative routes to BOTH the LG-OMG list
-    // (HF) and OMG's list (OHF). See getAvailableListCodes() in
-    // src/campaign/schema.js for the rule.
-    crossHouseListId: 'omg_hf', // OHF target for LG-OMG campaigns
-    logoPath:
-      'https://files.anedot.com/account_images/ffd1d648-9dbd-4c3c-af55-20015cb0b167/file/5328a370-562e-410a-8860-e90997728bcd.png',
-    logoWidth: '70%',
-    signaturePath: 'https://eimagesrv.com/email/omg/okeefesignature.png',
-    sigImageWidthPct: 38,
-    footerAddress: LG_FOOTER_ADDRESS,
-    houseFooterHtml: LG_HOUSE_FOOTER_HTML,
-    requiresBoxDisclaimer: false,
-    headlineSubheadDefault:
-      "James O'Keefe's Legal Defense Fund — administered by Liberty Guard",
-    nativeVideoTemplates: true,
-    tagline: "James's legal defense",
-  },
-
-  nclu: {
-    id: 'nclu',
-    displayName: 'NCLU',
-    shortName: 'NCLU',
-    brandColor: '#1a1a3a',
-    domain: 'nclu.org',
-    senderName: 'John M. Pierce',
-    senderTitle: "Harvard Law '00, NCLU Founder",
-    signoffGreeting: 'For Justice',
-    defaultDonationAmount: 35,
-    platforms: ['sendy'],
-    houseListId: 'nclu_hf',
-    logoPath: 'https://eimagesrv.com/email/nclu/nclu-header.png',
-    logoWidth: '95%',
-    signaturePath: 'https://eimagesrv.com/email/nclu/jmp-sig.png',
-    sigImageWidthPct: 46,
-    metallicFooterImg: 'https://eimagesrv.com/email/nclu/nclu-metallic-footer.jpg',
-    footerAddress: '&copy; 2026 NCLU<br>2909 W. New Haven Ave., PMB # 451<br>West Melbourne, FL 32904',
-    houseFooterHtml:
-      '<table align="center" border="0" cellpadding="0" cellspacing="0" style="border-collapse:collapse;width:100%;" width="100%"><tbody>' +
-      '<tr><td style="padding:20px;font-family:\'Helvetica Neue\',Helvetica,Arial,sans-serif;background-color:#292c34;font-size:14px;line-height:23px;color:#ffffff;text-align:center;">' +
-      '&copy; 2026 NCLU<br>2909 W. New Haven Ave., PMB # 451<br>West Melbourne, FL 32904<br><br>' +
-      '<a href="[unsubscribe]" style="text-decoration:underline;color:#ffffff;">Unsubscribe</a><br>' +
-      '<a href="[webversion]" style="text-decoration:underline;color:#ffffff;">View Web Version</a>' +
-      '</td></tr></tbody></table>',
-    requiresBoxDisclaimer: false,
-    tagline: 'court battles · legal defense',
-  },
-
-  hostem: {
-    id: 'hostem',
-    displayName: 'Project Hostem',
-    shortName: 'HOSTEM',
-    brandColor: '#2d3e50',         // dark slate navy — pulled from the project-hostem-lg.png header
-    brandColorAccent: '#f7cb00',   // gold — the CTA-button yellow used throughout the creative
-    domain: 'hostem.org',
-    senderName: 'Shane Cory',
-    senderTitle: 'Founder of Project Hostem',
-    signoffGreeting: 'Sincerely',
-    defaultDonationAmount: 35,
-    platforms: ['sendy'],
-    houseListId: 'hostem_hf',
-    logoPath: 'https://eimagesrv.com/email/hostem/project-hostem-lg.png',
-    logoWidth: '400',
-    signaturePath: 'https://eimagesrv.com/email/hostem/sc-sig.png',
-    sigImageWidthPct: 38,
-    // Same Partlow VA address as ALF / IC / TLD — Project Hostem is administered
-    // by American Liberty Fund so it sits at the same physical address.
-    footerAddress:
-      '&copy; 2026 Project Hostem<br>11300 Astarita Ave<br>Partlow, VA 22534',
-    // Dark #292c34 footer matching the mockup creative exactly.
-    houseFooterHtml:
-      '<table align="center" border="0" cellpadding="0" cellspacing="0" style="border-collapse:collapse;width:100%;" width="100%"><tbody>' +
-      '<tr><td style="padding-left:20px;padding-right:20px;padding-top:20px;padding-bottom:20px;font-family:\'Helvetica Neue\',Helvetica,Arial,sans-serif;background-color:#292c34;font-size:14px;line-height:23px;color:#ffffff;text-align:center;">' +
-      '&copy; 2026 Project Hostem<br>11300 Astarita Ave<br>Partlow, VA 22534<br><br>' +
-      '<a href="[unsubscribe]" style="text-decoration:underline;color:#ffffff;">Unsubscribe</a><br>' +
-      '<a href="[webversion]" style="text-decoration:underline;color:#ffffff;">View Web Version</a>' +
-      '</td></tr></tbody></table>',
-    requiresBoxDisclaimer: false,
-    tagline: 'corruption resistance · veteran-led',
-  },
-
-  fw: {
-    id: 'fw',
-    displayName: 'Freedom Watch',
-    shortName: 'FW',
-    brandColor: '#f9c83f', // gold/yellow sampled from the seal logo
-    domain: 'freedomwatchusa.org',
-    senderName: 'Larry Klayman',
-    senderTitle: 'Chairman and General Counsel, Freedom Watch, Inc.', // legacy single-line; new code uses signatureLine1/2
-    signatureLine1: 'Founder, Judicial Watch and Freedom Watch',
-    signatureLine2: 'Chairman and General Counsel, Freedom Watch, Inc.',
-    signoffGreeting: 'In Justice',
-    defaultDonationAmount: 25, // FW asks for $25 by default, not the $35 everyone else uses
-    platforms: ['sendy'],
-    houseListId: 'fw_hf',
-    // Transparent PNG (background removed from the old FW_RevvLogo.jpeg),
-    // halved to its native 150x150 — upload to this exact path on the SFTP
-    // before this goes live.
-    logoPath: 'https://eimagesrv.com/email/fw/fw-logo-seal.png',
-    logoWidth: '150',
-    signaturePath: 'https://eimagesrv.com/email/fw/larry_signature.png',
-    sigImageWidthPct: 35,
-    footerAddress:
-      '&copy; 2026 Freedom Watch, Inc.<br>2020 Pennsylvania Ave, NW #345<br>Washington, DC 20006',
-    // Dark footer — matches Shane's hand-built "Fauci 111 times" send exactly
-    // (background #292c34 / white text / pipe-separated unsub links), not the
-    // white-band style used by LG/OMG.
-    houseFooterHtml:
-      '<table align="center" border="0" cellpadding="0" cellspacing="0" style="border-collapse:collapse;width:100%;" width="100%"><tbody>' +
-      '<tr><td style="padding:20px;font-family:\'Helvetica Neue\',Helvetica,Arial,sans-serif;background-color:#292c34;font-size:13px;line-height:22px;color:#ffffff;text-align:center;">' +
-      '&copy; 2026 Freedom Watch, Inc.<br>2020 Pennsylvania Ave, NW #345<br>Washington, DC 20006<br><br>' +
-      'Freedom Watch is a 501(c)(3) organization. Gifts are tax-deductible to the extent allowed by law.<br><br>' +
-      '<a href="[unsubscribe]" style="color:#ffffff;text-decoration:underline;">Unsubscribe</a>&nbsp;&nbsp;|&nbsp;&nbsp;<a href="[webversion]" style="color:#ffffff;text-decoration:underline;">View Web Version</a>' +
-      '</td></tr></tbody></table>',
-    // Top-of-email unsubscribe strip copy (see renderUnsubscribeHeader in
-    // src/campaign/render.js) — matches Shane's exact copy/style (gray, not
-    // the generic blue link).
-    unsubHeaderHtml:
-      'Not interested in Freedom Watch updates? <a href="[unsubscribe]" style="color:#777777;text-decoration:underline;">Unsubscribe here</a>.',
-    // Larry's red-button theme (from Shane's "Fauci 111 times" send) — the
-    // default CTA button everywhere else is yellow/black (#f7cb00 / #000,
-    // see src/campaign/button-stamp.js). buttonColor/buttonTextColor are
-    // read by buildEmailButtonHtml via the `theme` param threaded through
-    // the body pipeline. linkColor is the inline-text donate-link color.
-    buttonColor: '#c8102e',
-    buttonTextColor: '#ffffff',
-    linkColor: '#b3121f',
-    requiresBoxDisclaimer: false,
-    tagline: 'legal watchdog · government accountability',
-  },
+  mira: artist({
+    id: 'mira',
+    displayName: 'Mira Vale',
+    shortName: 'MIRA',
+    brandColor: '#6b4e9b',
+    senderName: 'Mira Vale',
+    signoffGreeting: 'See you out there',
+    addressLine1: 'PO Box 2046',
+    addressLine2: 'Studio 4',
+    city: 'Los Angeles, CA',
+  }),
+  redline: artist({
+    id: 'redline',
+    displayName: 'Redline Saints',
+    shortName: 'RDS',
+    brandColor: '#c0392b',
+    senderName: 'The Saints',
+    signoffGreeting: 'Keep it loud',
+    addressLine1: 'PO Box 2046',
+    addressLine2: 'Garage B',
+    city: 'Detroit, MI',
+  }),
+  glass: artist({
+    id: 'glass',
+    displayName: 'Glass Harbor',
+    shortName: 'GLASS',
+    brandColor: '#1f6f8b',
+    senderName: 'Glass Harbor',
+    signoffGreeting: 'Until the next tide',
+    addressLine1: 'PO Box 2046',
+    addressLine2: 'Pier 7',
+    city: 'Portland, OR',
+  }),
+  nightschool: artist({
+    id: 'nightschool',
+    displayName: 'Night School',
+    shortName: 'NS',
+    brandColor: '#2c3e50',
+    senderName: 'Night School',
+    signoffGreeting: 'Class dismissed',
+    addressLine1: 'PO Box 2046',
+    addressLine2: 'Unit 12',
+    city: 'Atlanta, GA',
+  }),
+  lowvolt: artist({
+    id: 'lowvolt',
+    displayName: 'Low Voltage',
+    shortName: 'LV',
+    brandColor: '#d4a017',
+    senderName: 'Low Voltage',
+    signoffGreeting: 'Stay charged',
+    addressLine1: 'PO Box 2046',
+    addressLine2: 'Warehouse 3',
+    city: 'Brooklyn, NY',
+  }),
 };
 
-/** Default placeholder graphic for the right-floated SIDEBAR layout (~321×400 portrait). */
-export const PLACEHOLDER_GRAPHIC_URL =
-  'http://eimagesrv.wpengine.com/email/placeholder.png';
-
-/** Default placeholder graphic for the full-width ROADBLOCK layout (16:9 video still). */
-export const PLACEHOLDER_VIDEO_GRAPHIC_URL =
-  'http://eimagesrv.wpengine.com/email/placeholder_video.png';
-
-/** Get client by id, or undefined */
 export function getClient(id) {
   return CLIENTS[id];
 }
 
-/** All client ids (for picker UIs) */
 export function allClientIds() {
   return Object.keys(CLIENTS);
 }
 
-/** Get display name for an id, falls back to id */
 export function clientDisplayName(id) {
   return CLIENTS[id]?.displayName ?? id;
 }
 
-/** Get short UTM slug for display chips */
 export function clientShortName(id) {
   return CLIENTS[id]?.shortName ?? id.toUpperCase();
 }

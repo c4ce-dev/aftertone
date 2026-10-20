@@ -5,7 +5,7 @@
 // No test framework — just `node:assert` + a tiny describe/it shim. The point
 // is to lock in the rules every other file in this app depends on:
 //
-//   1. labelFor() correctly derives HF/OHF/MB/3P/crossover from source × dest
+//   1. labelFor() correctly derives HF/AM/3P/crossover from source × dest
 //   2. OHF is exclusive to LG-OMG → OMG (the rule that bit us last time)
 //   3. getAvailableListCodes() reflects rule #2
 //   4. Variant overrides don't leak into base
@@ -28,7 +28,13 @@ import {
   markStepDone,
   generateUniqueCampaignId,
 } from '../src/campaign/schema.js';
-import { CLIENTS } from '../src/hub/clients.js';
+import {
+  CLIENTS,
+  artist,
+  mailingFooterIsComplete,
+  normalizeHexColor,
+  resolveClientUrl,
+} from '../src/hub/clients.js';
 import { LISTS } from '../src/hub/lists.js';
 
 // ──────────────────────────────────────────────────────────────────────────
@@ -113,10 +119,10 @@ describe('labelFor — source × destination → routing label', () => {
     assert.equal(labelFor('lg_omg', 'client', 'lg_omg_hf'), 'HF');
   });
 
-  test('client → IC or TLD = MB (sponsored prospect)', () => {
-    assert.equal(labelFor('omg', 'client', 'ic'), 'MB');
-    assert.equal(labelFor('alf', 'client', 'tld'), 'MB');
-    assert.equal(labelFor('lg_omg', 'client', 'ic'), 'MB');
+  test('client → IC or TLD = AM (sponsored prospect)', () => {
+    assert.equal(labelFor('omg', 'client', 'ic'), 'AM');
+    assert.equal(labelFor('alf', 'client', 'tld'), 'AM');
+    assert.equal(labelFor('lg_omg', 'client', 'ic'), 'AM');
   });
 
   test('LG-OMG → OMG house file = OHF (and ONLY that pair)', () => {
@@ -148,21 +154,21 @@ describe('labelFor — source × destination → routing label', () => {
 });
 
 describe('getAvailableListCodes — LP automator picker', () => {
-  test('every client gets HF + MB', () => {
+  test('every client gets HF + AM', () => {
     for (const id of ['omg', 'alf', 'lg', 'mfa', 'll', 'nclu']) {
       const codes = getAvailableListCodes(id);
       assert.ok(codes.includes('HF'), `${id} should include HF`);
-      assert.ok(codes.includes('MB'), `${id} should include MB`);
+      assert.ok(codes.includes('AM'), `${id} should include AM`);
       assert.ok(!codes.includes('OHF'), `${id} should NOT include OHF`);
     }
   });
 
   test('LG-OMG additionally gets OHF', () => {
     const codes = getAvailableListCodes('lg_omg');
-    assert.deepEqual(codes, ['HF', 'OHF', 'MB']);
+    assert.deepEqual(codes, ['HF', 'OHF', 'AM']);
   });
 
-  test('OHF is positioned between HF and MB for LG-OMG', () => {
+  test('OHF is positioned between HF and AM for LG-OMG', () => {
     const codes = getAvailableListCodes('lg_omg');
     assert.equal(codes.indexOf('OHF'), 1);
   });
@@ -170,14 +176,10 @@ describe('getAvailableListCodes — LP automator picker', () => {
 
 describe('THREE_P_CODES registry', () => {
   test('contains the current known vendor codes', () => {
-    assert.equal(THREE_P_CODES.length, 12);
-    for (const code of [
-      'BM', 'BMD', 'BWL', 'DPLOY', 'EM', 'HFS',
-      'MHM', 'OM', 'OP', 'POPA', 'RFS', 'RMET',
-    ]) {
+    assert.equal(THREE_P_CODES.length, 6);
+    for (const code of ['PITCH', 'TAPE', 'NOISE', 'CLUB', 'WIRE', 'ROOM']) {
       assert.ok(THREE_P_CODES.includes(code), `${code} should be in THREE_P_CODES`);
     }
-    // AV was retired (no longer pitched to).
     assert.ok(!THREE_P_CODES.includes('AV'), 'AV should be removed');
   });
 });
@@ -229,7 +231,7 @@ describe('Variant management', () => {
     assert.equal(c.base.bodyHtml, '<p>base</p>');
 
     // Variant we never set still resolves to plain base
-    const mbFields = resolveVariant(c, 'MB');
+    const mbFields = resolveVariant(c, 'AM');
     assert.equal(mbFields.bodyHtml, '<p>base</p>');
   });
 
@@ -241,12 +243,12 @@ describe('Variant management', () => {
     });
     approveVariant(c, 'HF');
     approveVariant(c, 'OHF');
-    approveVariant(c, 'MB');
+    approveVariant(c, 'AM');
 
     setVariantOverride(c, 'OHF', { bodyHtml: '<p>OHF only</p>' });
 
     assert.equal(c.variants.HF.approved, true, 'HF should still be approved');
-    assert.equal(c.variants.MB.approved, true, 'MB should still be approved');
+    assert.equal(c.variants.AM.approved, true, 'AM should still be approved');
     assert.equal(c.variants.OHF.approved, false, 'OHF should be dirty');
   });
 });
@@ -353,6 +355,40 @@ describe('Registry consistency', () => {
         assert.ok(list.sponsorBarTemplate, `${list.id} missing sponsorBarTemplate`);
       }
     }
+  });
+});
+
+describe('artist registry records', () => {
+  test('mira has a default Client URL and a complete house footer', () => {
+    assert.equal(CLIENTS.mira.url, 'https://mira.aftertone.demo');
+    assert.equal(CLIENTS.mira.domain, 'mira.aftertone.demo');
+    assert.equal(CLIENTS.mira.brandColor, '#6b4e9b');
+    assert.equal(CLIENTS.mira.addressLine1, 'PO Box 2046');
+    assert.equal(CLIENTS.mira.addressLine2, 'Studio 4');
+    assert.ok(mailingFooterIsComplete(CLIENTS.mira.houseFooterHtml));
+    assert.match(CLIENTS.mira.houseFooterHtml, /Mira Vale<br>PO Box 2046<br>Studio 4<br>Los Angeles, CA/);
+    assert.doesNotMatch(CLIENTS.mira.houseFooterHtml, /c\/o Aftertone Media/);
+  });
+
+  test('normalizeHexColor and resolveClientUrl accept overrides', () => {
+    assert.equal(normalizeHexColor('6B4E9B'), '#6b4e9b');
+    assert.equal(normalizeHexColor('#abc'), '#aabbcc');
+    const rec = artist({
+      id: 'harbor',
+      displayName: 'Harbor Kids',
+      shortName: 'HK',
+      brandColor: '2a8fdc',
+      senderName: 'Harbor Kids',
+      signoffGreeting: 'Soon',
+      addressLine1: 'PO Box 2046',
+      addressLine2: 'Suite 9',
+      city: 'Austin, TX',
+      url: 'https://harborkids.example',
+    });
+    assert.equal(rec.brandColor, '#2a8fdc');
+    assert.equal(resolveClientUrl(rec), 'https://harborkids.example');
+    assert.ok(mailingFooterIsComplete(rec.houseFooterHtml));
+    assert.match(rec.houseFooterHtml, /Harbor Kids<br>PO Box 2046<br>Suite 9<br>Austin, TX/);
   });
 });
 

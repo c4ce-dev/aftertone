@@ -48,21 +48,20 @@ export function slugFromFilename(name) {
  * @param {string} relPath   — 'Weekly Drop/OMG House/big-murkowski.docx'
  * @param {string} fallback  — client id to use when no folder matches
  */
-export function inferSourceIdFromPath(relPath, fallback = 'omg') {
+export function inferSourceIdFromPath(relPath, fallback = 'mira') {
   const segments = String(relPath || '')
     .split(/[/\\]/)
-    .slice(0, -1) // drop the filename — only folders vote
+    .slice(0, -1)
     .map((s) => s.trim().toLowerCase())
     .filter(Boolean);
 
   for (const seg of segments) {
-    // LG-OMG before LG/OMG — it contains both words and would match either.
-    if (/\blg[\s_-]*omg\b/.test(seg)) return 'lg_omg';
-  }
-  for (const seg of segments) {
-    if (/\bomg\b/.test(seg)) return 'omg';
-    if (/\blg\b/.test(seg)) return 'lg';
     if (CLIENTS[seg]) return seg;
+    if (/\bmira\b/.test(seg)) return 'mira';
+    if (/\bredline\b/.test(seg)) return 'redline';
+    if (/\bglass\b/.test(seg)) return 'glass';
+    if (/\bnight/.test(seg)) return 'nightschool';
+    if (/\blowvolt|low.?volt/.test(seg)) return 'lowvolt';
   }
   return fallback;
 }
@@ -132,10 +131,7 @@ export function buildCampaignFromExtraction({
 
   c.lpConfig.listCodes = getAvailableListCodes(sourceId);
   ensureVariant(c, 'HF');
-  ensureVariant(c, 'MB');
-  // LG-OMG cross-promotes into OMG's house file. getAvailableListCodes() already
-  // knows this — keep the variant in step with it rather than re-deciding here.
-  if (c.lpConfig.listCodes.includes('OHF')) ensureVariant(c, 'OHF');
+  ensureVariant(c, 'AM');
 
   if (sourceDocName) {
     c.meta = c.meta || {};

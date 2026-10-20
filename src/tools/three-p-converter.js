@@ -1,10 +1,10 @@
 // src/tools/three-p-converter.js
 //
-// Tools tab → MB → 3P converter.
+// Tools tab → AM → 3P converter.
 //
 // INPUT:  a complete pasted prospect-list HTML email (the kind we send to
 //         IC or TLD — full DOCTYPE → </html> document, with unsubscribe
-//         header, sponsor bar, MB body, and prospect-list footer).
+//         header, sponsor bar, AM body, and prospect-list footer).
 //
 // OUTPUT: one full HTML document per 3P vendor code (AV, BM, BMD, …),
 //         where:
@@ -16,7 +16,7 @@
 //           4. A minimal 3P footer line is appended in its place — just the
 //              client display name, mirroring render.js's 3P footer choice.
 //           5. Every donation URL is rewritten:
-//                path:        …/{slug}-mb         →  …/{slug}-mb-{code}
+//                path:        …/{slug}-am         →  …/{slug}-am-{code}
 //                utm_medium:  tld | ic            →  {code} (lowercased)
 //              The utm_source / utm_campaign / amount values are preserved.
 //
@@ -25,12 +25,12 @@
 import { THREE_P_CODES } from '../campaign/schema.js';
 
 // ──────────────────────────────────────────────────────────────────────────
-// URL rewrite — MB donation URLs → 3P donation URLs
+// URL rewrite — AM donation URLs → 3P donation URLs
 // ──────────────────────────────────────────────────────────────────────────
 
 /**
- * Rewrite a single URL string: path slug `-mb` → `-mb-{code}`, utm_medium
- * `tld|ic` → `{code}`. URLs that don't look like MB donate URLs are left alone.
+ * Rewrite a single URL string: path slug `-am` → `-am-{code}`, utm_medium
+ * `tld|ic` → `{code}`. URLs that don't look like AM donate URLs are left alone.
  *
  * @param {string} rawUrl  — may contain `&amp;` HTML entities
  * @param {string} code    — one of THREE_P_CODES (case-insensitive)
@@ -51,18 +51,18 @@ export function rewriteDonationUrlForCode(rawUrl, code) {
   try { u = new URL(decoded); } catch { return rawUrl; }
 
   // Only rewrite URLs that look like prospect-list donation links.
-  // Heuristic: path ends in `-mb` (with optional trailing slash) AND/OR
+  // Heuristic: path ends in `-am` (with optional trailing slash) AND/OR
   // utm_medium is tld/ic. We accept either signal so a stripped-down URL
   // with just `?utm_medium=tld&amp;…` still rewrites.
   const path = u.pathname.replace(/\/+$/, '');
-  const endsInMb = /-mb$/.test(path);
+  const endsInAm = /-am$/.test(path);
   const utmMedium = (u.searchParams.get('utm_medium') || '').toLowerCase();
   // Prospect-list donate URLs mark the medium as the list (tld|ic) or the
   // generic `prospect` (hand-built creatives). All three become the vendor code.
-  const isProspectMedium = utmMedium === 'tld' || utmMedium === 'ic' || utmMedium === 'prospect';
-  if (!endsInMb && !isProspectMedium) return rawUrl;
+  const isProspectMedium = ['tld', 'ic', 'prospect', 'setlist', 'bside', 'backstage', 'am'].includes(utmMedium);
+  if (!endsInAm && !isProspectMedium) return rawUrl;
 
-  if (endsInMb) {
+  if (endsInAm) {
     const trailing = u.pathname.endsWith('/') ? '/' : '';
     u.pathname = path + '-' + codeLower + trailing;
   }
@@ -90,7 +90,7 @@ export function rewriteAllUrlsInHtml(html, code) {
 }
 
 // ──────────────────────────────────────────────────────────────────────────
-// Strippers — remove prospect-list chrome from a pasted MB email
+// Strippers — remove prospect-list chrome from a pasted AM email
 // ──────────────────────────────────────────────────────────────────────────
 
 /**
@@ -203,7 +203,7 @@ export function stripUnsubscribeHeader(html) {
 /** Strip the IC/TLD sponsor bar (the "from our sponsor" block — table or row). */
 export function stripSponsorBar(html) {
   if (!html) return html;
-  // Media Bridge emits "read the update below from our sponsor"; some creatives
+  // Aftertone Media emits "read the update below from our sponsor"; some creatives
   // say "message" instead of "update". Fall back to the shorter, always-present
   // "from our sponsor," phrase so both wordings match.
   const markers = [
@@ -264,7 +264,7 @@ function removeListLogoInline(html, logoSrc) {
 
 /**
  * Remove IC/TLD list-branding wordmarks. For 3P the recipient is on the vendor's
- * list, not IC/TLD, so the list masthead must never ship. In standard MB renders
+ * list, not IC/TLD, so the list masthead must never ship. In standard AM renders
  * the wordmark rides inside the sponsor-bar table (already stripped); this covers
  * hand-built creatives where the masthead is its own standalone row.
  *
@@ -362,7 +362,7 @@ const PLACEHOLDER_HREFS = new Set(['[unsubscribe]', '[webversion]', '[preview]']
 
 /**
  * Classify a single href into one of:
- *   donate       — contains utm_campaign=mb (will be rewritten to 3P)
+ *   donate       — contains utm_campaign=am (will be rewritten to 3P)
  *   placeholder  — Sendy/Mautic placeholder ([unsubscribe], [webversion])
  *   anchor       — '#' or empty
  *   mailto       — `mailto:` link
@@ -378,9 +378,9 @@ export function classifyHref(href) {
   if (h.startsWith('mailto:')) return 'mailto';
   if (h.startsWith('tel:')) return 'tel';
   if (/^https?:/i.test(h)) {
-    // Donate URL heuristic = utm_campaign=mb (case-insensitive). Allow
+    // CTA URL heuristic = utm_campaign=am (case-insensitive). Allow
     // either decoded `&` or HTML-entity `&amp;` separators.
-    if (/[?&](?:amp;)?utm_campaign=mb\b/i.test(h)) return 'donate';
+    if (/[?&](?:amp;)?utm_campaign=am\b/i.test(h)) return 'donate';
     return 'external';
   }
   return 'other';
@@ -469,7 +469,7 @@ function stripOuterBackground(html) {
 //   clientCode   — short uppercase code (OMG, ALF, NCLU, ...) by inspecting
 //                  the donate URL's account-slug + path-prefix
 //   campaignTitle — the URL slug WITHOUT the leading client prefix and
-//                  WITHOUT the trailing -mb (the campaign's pure name)
+//                  WITHOUT the trailing -am (the campaign's pure name)
 // ──────────────────────────────────────────────────────────────────────────
 
 // Account-slug → client code map. Mirrors the rules in src/campaign/render.js
@@ -493,7 +493,7 @@ const ACCOUNT_SLUG_TO_CLIENT = {
 };
 
 // Path-prefix → client code (strongest signal — embedded in the URL slug).
-// Example path: /okeefemediagroup/lg-omg-cannot-be-beaten-mb → "lg-omg" prefix
+// Example path: /okeefemediagroup/lg-omg-cannot-be-beaten-am → "lg-omg" prefix
 const PATH_PREFIX_TO_CLIENT = [
   // Order matters — longer prefixes first so "lg-omg-" wins over "lg-".
   ['lg-omg-', 'LG-OMG'],
@@ -530,14 +530,14 @@ export function deriveCampaignFilenameParts(html) {
   let u;
   try { u = new URL(url); } catch { return { clientCode: null, campaignTitle: null }; }
 
-  // Path is /{accountSlug}/{prefix}{slug}-mb[-{code}]
+  // Path is /{accountSlug}/{prefix}{slug}-am[-{code}]
   const segs = u.pathname.split('/').filter(Boolean);
   if (segs.length < 2) return { clientCode: null, campaignTitle: null };
   const accountSlug = segs[0];
   let pathSlug = segs[1];
 
-  // Strip trailing -mb-{code} OR -mb (we may be reading a converted file)
-  pathSlug = pathSlug.replace(/-mb(?:-[a-z0-9]+)?$/i, '');
+  // Strip trailing -am-{code} OR -am (we may be reading a converted file)
+  pathSlug = pathSlug.replace(/-am(?:-[a-z0-9]+)?$/i, '');
 
   // Determine client code: prefer the path prefix (strongest signal),
   // fall back to the account-slug map. Then strip the prefix from pathSlug.
@@ -580,7 +580,7 @@ export function buildThreePFilename(parts, vendorCode, dateStr) {
 // ──────────────────────────────────────────────────────────────────────────
 
 /**
- * Convert an MB (prospect-list) HTML email into the 3P version for one
+ * Convert an AM (prospect-list) HTML email into the 3P version for one
  * vendor code.
  *
  * @param {string} html  — full prospect-list HTML, complete document
@@ -589,7 +589,7 @@ export function buildThreePFilename(parts, vendorCode, dateStr) {
  *           html   — converted full HTML document, ready to download
  *           report — counts of what was stripped and rewritten
  */
-export function convertMbHtmlTo3P(html, code) {
+export function convertAmHtmlTo3P(html, code) {
   const report = {
     code: String(code).toUpperCase(),
     strippedUnsubHeader: false,
@@ -660,13 +660,13 @@ export function convertMbHtmlTo3P(html, code) {
 }
 
 /**
- * Convert an MB email into all 11 3P variants at once.
+ * Convert an AM email into all 11 3P variants at once.
  * Returns an object keyed by code: { AV: { html, report }, BM: { html, report }, … }
  */
-export function convertMbHtmlToAllThreeP(html, codes = THREE_P_CODES) {
+export function convertAmHtmlToAllThreeP(html, codes = THREE_P_CODES) {
   const out = {};
   for (const code of codes) {
-    out[code] = convertMbHtmlTo3P(html, code);
+    out[code] = convertAmHtmlTo3P(html, code);
   }
   return out;
 }

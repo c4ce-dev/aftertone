@@ -1,0 +1,10 @@
+.env
+.env.*
+!.env.example
+.git
+test
+fixtures
+debug zips/
+*.log
+.DS_Store
+node_modules

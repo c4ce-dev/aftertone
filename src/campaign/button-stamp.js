@@ -19,21 +19,33 @@ import {
 } from './xlink-utils.js';
 
 const XLINK_HREF = XLINK_HREF_RE;
-const CTA_TEXT = /\b(click here|donate|contribute|give now|give today|chip in|support us|send \$|\$\d+|donate now|contribute now|give \$|join now|stand with|pitch in|watch|act now)\b/i;
+const CTA_TEXT = /\b(listen|stream|spotify|tickets|tour|merch|shop|pre-?save|watch|premiere|follow|subscribe|click here)\b/i;
 // STAMPED_BUTTON_MARKER lets us recognize an already-stamped button regardless
 // of its theme color (yellow, red, whatever future clients need). The legacy
 // #f7cb00 / cta-button-wrap checks stay for content stamped before this marker
 // existed.
-export const STAMPED_BUTTON_MARKER = 'data-mb-cta-btn';
+export const STAMPED_BUTTON_MARKER = 'data-am-cta-btn';
 export const ALREADY_BUTTON = new RegExp(
   `${STAMPED_BUTTON_MARKER}|background-color\\s*:\\s*#f7cb00|cta-button-wrap`,
   'i',
 );
 
 /** Same markup as createQaRtfEditor case 'button' in app.js */
+/** Recolor already-stamped CTA buttons to match a new artist theme. */
+export function rethemeStampedButtons(html, theme) {
+  if (!html) return html || '';
+  const bg = theme?.buttonColor || '#f7cb00';
+  const fg = theme?.buttonTextColor || '#000';
+  return String(html).replace(/<a\b([^>]*data-am-cta-btn[^>]*)>/gi, (full, attrs) => {
+    let next = attrs.replace(/background-color\s*:\s*[^;"]+/gi, `background-color:${bg}`);
+    next = next.replace(/(?<!background-)color\s*:\s*[^;"]+/gi, `color:${fg}`);
+    return `<a${next}>`;
+  });
+}
+
 export function buildEmailButtonHtml(href, label, theme) {
   const safeHref = href || 'xlinkx';
-  const text = String(label || 'Donate').trim();
+  const text = String(label || 'Listen').trim();
   const bg = theme?.buttonColor || '#f7cb00';
   const fg = theme?.buttonTextColor || '#000';
   return (
@@ -96,7 +108,7 @@ export function wrapInlineCtaParagraph(href, labelHtml) {
 
 export function isTierDonateText(plainText) {
   const t = String(plainText || '').replace(/\s+/g, ' ').trim();
-  return /DONATE\s*\$[\d,]+/i.test(t) || /^\$[\d,]+\s*$/.test(t) || /^►\s*DONATE/i.test(t);
+  return /^(LISTEN|GET TICKETS|SHOP|PRE-?SAVE|WATCH|FOLLOW)\b/i.test(t);
 }
 
 function stripTags(s) {
@@ -107,9 +119,8 @@ export function isDonateCtaText(plainText) {
   const t = String(plainText || '').replace(/\s+/g, ' ').trim();
   if (!t) return false;
   if (/^▶/.test(t)) return t.length <= 120;
-  if (/^(MATCH YOUR|DOUBLE MY|CLOSE THE GAP|CHIP IN|DONATE)\b/i.test(t)) return true;
+  if (/^(LISTEN NOW|GET TICKETS|SHOP NOW|PRE-?SAVE|WATCH NOW|FOLLOW)\b/i.test(t)) return true;
   if (isTierDonateText(t)) return true;
-  if (/^\$[\d,]+/.test(t)) return true;
   if (CTA_TEXT.test(t) && (t === t.toUpperCase() || /^click here/i.test(t))) return true;
   if (t.length <= 80 && t === t.toUpperCase() && CTA_TEXT.test(t)) return true;
   return false;
@@ -125,7 +136,7 @@ export function isStandaloneCtaParagraph(plainText) {
   if (/the match expires/i.test(t) && !/^▶/.test(t)) return false;
   if (/^▶/.test(t)) return t.length <= 120;
   if (isTierDonateText(t)) return true;
-  if (/^(CHIP IN|DONATE|MATCH YOUR|DOUBLE|CLOSE THE GAP|WATCH|CLICK HERE)/i.test(t) && t.length <= 100) {
+  if (/^(LISTEN|GET TICKETS|SHOP|PRE-?SAVE|WATCH|FOLLOW|CLICK HERE)/i.test(t) && t.length <= 100) {
     return true;
   }
   return false;

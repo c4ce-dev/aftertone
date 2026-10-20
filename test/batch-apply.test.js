@@ -30,11 +30,11 @@ test('buildBatchDraft reads subject + graphic fields', () => {
   const c = createCampaign({ slug: 'test', sourceId: 'omg', sourceKind: 'client' });
   c.base.subjects = [{ id: 's1', text: 'A', source: 'extracted' }, { id: 's2', text: 'B', source: 'extracted' }];
   c.base.defaultSubjectId = 's2';
-  c.graphic = { ftpUrl: 'http://eimagesrv.com/email/x.png', isPlaceholder: false, file: 'x.png' };
+  c.graphic = { ftpUrl: 'https://images.unsplash.com/photo-x.jpg', isPlaceholder: false, file: 'x.png' };
   c.lpConfig.youtubeUrl = 'https://youtu.be/abc';
   const d = buildBatchDraft(c);
   assert.equal(d.defaultSubjectId, 's2');
-  assert.equal(d.graphicFtp, 'http://eimagesrv.com/email/x.png');
+  assert.equal(d.graphicFtp, 'https://images.unsplash.com/photo-x.jpg');
   assert.equal(d.youtubeUrl, 'https://youtu.be/abc');
 });
 
@@ -42,11 +42,11 @@ test('applyBatchDraft persists graphic URL', () => {
   const c = createCampaign({ slug: 'test', sourceId: 'omg', sourceKind: 'client' });
   c.base.subjects = [{ id: 's1', text: 'A', source: 'extracted' }];
   applyBatchDraft(c, {
-    graphicFtp: 'http://eimagesrv.com/email/hero.png',
+    graphicFtp: 'https://images.unsplash.com/photo-hero.jpg',
     graphicFile: 'hero.png',
     youtubeUrl: '',
   });
-  assert.equal(c.graphic.ftpUrl, 'http://eimagesrv.com/email/hero.png');
+  assert.equal(c.graphic.ftpUrl, 'https://images.unsplash.com/photo-hero.jpg');
   assert.equal(c.graphic.isPlaceholder, false);
 });
 test('applyBatchDraft updates client, slug, greeting, and subject', () => {
