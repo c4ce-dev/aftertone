@@ -104,6 +104,7 @@ const state = {
   activeCampaignId: store.meta.get('activeCampaignId') || null,
   variantKey: 'HF',
   campaignFilter: 'all',
+  campaignSearch: '',
   registryDetail: (() => {
     try { return JSON.parse(sessionStorage.getItem('aftertone.registryDetail') || 'null'); }
     catch { return null; }
@@ -982,6 +983,32 @@ function campaignMatchesFilter(c, filter) {
   return true;
 }
 
+function campaignSearchHaystack(c) {
+  const client = CLIENTS[c.sourceId];
+  return [
+    c.slug,
+    slugTitle(c.slug),
+    c.id,
+    c.sourceId,
+    clientShortLabel(c.sourceId),
+    client?.displayName,
+    c.meta?.sourceDocName,
+  ].filter(Boolean).join(' ').toLowerCase();
+}
+
+function campaignMatchesSearch(c, query) {
+  const needle = String(query || '').trim().toLowerCase();
+  if (!needle) return true;
+  return campaignSearchHaystack(c).includes(needle);
+}
+
+function visibleCampaigns() {
+  return listHouseCampaigns()
+    .slice()
+    .sort(campaignListOrder)
+    .filter((c) => campaignMatchesFilter(c, state.campaignFilter) && campaignMatchesSearch(c, state.campaignSearch));
+}
+
 function campaignWorkChipsHtml(c) {
   if (c.completedAt) {
     const tagged = WORK_LANES.filter((code) => isWrittenFor(c, code));
@@ -995,42 +1022,66 @@ function campaignWorkChipsHtml(c) {
 }
 
 function campaignsView() {
-  const rows = listHouseCampaigns().slice().sort(campaignListOrder);
   const selected = state.campaignSelectedIds;
-  const filtered = rows.filter((c) => campaignMatchesFilter(c, state.campaignFilter));
+  const filtered = visibleCampaigns();
   const selCount = selected?.size || 0;
-  return `<section class="panel"><h3>Campaigns</h3>
-    <div class="row" style="margin-bottom:12px;flex-wrap:wrap;gap:8px;align-items:center">
-      ${['all', 'inflight', 'threep', 'done'].map((f) => `<button class="tab ${state.campaignFilter === f ? 'on' : ''} campaign-filter" data-filter="${f}">${f === 'all' ? 'All' : f === 'inflight' ? 'In flight' : f === 'threep' ? '3P pending' : 'Done'}</button>`).join('')}
-      ${selCount ? `<span class="muted" style="font-size:12px">${selCount} selected</span>` : ''}
-      <label class="muted" style="font-size:12px;display:flex;align-items:center;gap:6px;margin-left:auto">
-        <input type="checkbox" id="campaigns-select-all" ${selCount === filtered.length && filtered.length ? 'checked' : ''}> Select all on page
-      </label>
+  const allSelected = selCount === filtered.length && filtered.length > 0;
+  const emptyCopy = listHouseCampaigns().some((c) => campaignMatchesFilter(c, state.campaignFilter))
+    ? 'No campaigns match this search.'
+    : 'No campaigns in this filter.';
+  return `<section class="panel campaigns-page">
+    <div class="camp-head">
+      <h3>Campaigns</h3>
+      <button type="button" class="btn primary camp-new" data-action="open-new-sheet">New Campaign</button>
     </div>
-    ${filtered.length === 0 ? '<p class="muted">No campaigns in this filter.</p>' : filtered.map((c) => {
+    <div class="camp-filters" role="tablist" aria-label="Campaign filters">
+      ${['all', 'inflight', 'threep', 'done'].map((f) => {
+        const label = f === 'all' ? 'All' : f === 'inflight' ? 'In flight' : f === 'threep' ? '3P pending' : 'Done';
+        return `<button type="button" class="tab ${state.campaignFilter === f ? 'on' : ''} campaign-filter" role="tab" aria-selected="${state.campaignFilter === f}" data-filter="${f}">${label}</button>`;
+      }).join('')}
+    </div>
+    <label class="camp-search-wrap">
+      <span class="visually-hidden">Search campaigns</span>
+      <input type="search" id="campaigns-search" class="camp-search" placeholder="Search name or client" value="${escapeAttr(state.campaignSearch || '')}" autocomplete="off">
+    </label>
+    ${selCount ? `<div class="camp-bulk" role="toolbar" aria-label="Bulk campaign actions">
+      <span class="camp-bulk-count">${selCount} selected</span>
+      <label class="camp-bulk-all"><input type="checkbox" id="campaigns-select-all" ${allSelected ? 'checked' : ''}> Select all</label>
+      <button type="button" class="qa-tbtn" id="campaigns-clear-sel">Clear</button>
+    </div>` : ''}
+    <p class="muted camp-empty" ${filtered.length ? 'hidden' : ''}>${emptyCopy}</p>
+    ${filtered.map((c) => {
       const chips = campaignWorkChipsHtml(c);
       const isChecked = selected?.has(c.id);
+      const name = slugTitle(c.slug);
+      const client = clientShortLabel(c.sourceId);
+      const completeLabel = c.completedAt ? 'Reopen' : 'Mark complete';
       return `
-        <div class="list-item">
-          <div class="row" style="justify-content:space-between;align-items:center">
-            <div class="row" style="gap:8px;align-items:center;flex:1;min-width:0">
-              <input type="checkbox" class="campaign-select-check" data-campaign-select="${escapeAttr(c.id)}" ${isChecked ? 'checked' : ''}>
-              <div style="min-width:0">
-                <strong>${escapeHtml(c.slug)}</strong>
-                <span class="muted"> · ${escapeHtml(clientShortLabel(c.sourceId))}</span>
-                ${c.meta?.sourceDocName
-                  ? `<div class="muted" style="font-size:11px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${escapeAttr(c.meta.sourceDocName)}">📄 ${escapeHtml(c.meta.sourceDocName)}</div>`
-                  : ''}
-              </div>
+        <article class="list-item camp-row" data-search="${escapeAttr(campaignSearchHaystack(c))}">
+          <div class="camp-row-main">
+            <input type="checkbox" class="campaign-select-check" data-campaign-select="${escapeAttr(c.id)}" ${isChecked ? 'checked' : ''} aria-label="Select ${escapeAttr(name)}">
+            <button type="button" class="camp-id open-c" data-id="${c.id}" title="${escapeAttr(`${name} · ${client}`)}">
+              <span class="camp-name">${escapeHtml(c.slug)}</span>
+              <span class="camp-client">${escapeHtml(client)}${c.meta?.sourceDocName ? ` · ${escapeHtml(c.meta.sourceDocName)}` : ''}</span>
+            </button>
+            <span class="camp-status ${c.completedAt ? 'done' : 'live'}">${c.completedAt ? 'Done' : 'Open'}</span>
+            <button type="button" class="btn camp-open-btn open-c" data-id="${c.id}">Open</button>
+            <div class="camp-desktop-actions">
+              <button type="button" class="btn ${c.completedAt ? 'green' : ''}" data-campaign-complete="${escapeAttr(c.id)}" title="${c.completedAt ? 'Move out of Done' : 'Move to Done'}">${c.completedAt ? 'Completed' : 'Mark completed'}</button>
+              <button type="button" class="btn campaign-delete" data-campaign-delete="${escapeAttr(c.id)}" title="Remove from local storage">Delete</button>
             </div>
-            <button class="btn open-c" data-id="${c.id}">Open</button>
-            <button class="btn ${c.completedAt ? 'green' : ''}" data-campaign-complete="${escapeAttr(c.id)}" title="${c.completedAt ? 'Move out of Done' : 'Move to Done'}">${c.completedAt ? 'Completed' : 'Mark completed'}</button>
-            <button class="btn campaign-delete" data-campaign-delete="${escapeAttr(c.id)}" title="Remove from local storage">Delete</button>
           </div>
-          <div class="row" style="margin-top:8px;gap:6px;flex-wrap:wrap">
-            ${chips}
+          <div class="camp-row-meta">
+            <div class="camp-lanes">${chips}</div>
+            <details class="camp-more">
+              <summary class="camp-more-btn" aria-label="More actions for ${escapeAttr(name)}">⋯</summary>
+              <div class="camp-more-menu">
+                <button type="button" data-campaign-complete="${escapeAttr(c.id)}">${completeLabel}</button>
+                <button type="button" class="danger campaign-delete" data-campaign-delete="${escapeAttr(c.id)}">Delete</button>
+              </div>
+            </details>
           </div>
-        </div>`;
+        </article>`;
     }).join('')}
   </section>`;
 }
@@ -1417,8 +1468,8 @@ function lpView() {
           <div class="qa-flab"><span class="lab">Campaign</span><span class="auto">same object as the editor</span></div>
           <select id="lp-campaign" class="qa-input">${options}</select>
         </div>
-        <div class="qa-row-split" style="align-items:stretch;gap:16px;margin-top:8px">
-          <div style="flex:1;min-width:0">
+        <div class="lp-workspace">
+          <div class="lp-form">
             <div class="qa-field">
               <div class="qa-flab"><span class="lab">Headline</span></div>
               <input id="lp-headline" class="qa-input" value="${escapeAttr(draft.headline)}" placeholder="Page headline">
@@ -1445,10 +1496,10 @@ function lpView() {
               <button type="button" class="btn primary" id="lp-export-btn">Export HTML</button>
             </div>
           </div>
-          <div style="flex:1;min-width:0">
+          <div class="lp-preview-col">
             <div class="qa-flab"><span class="lab">Live preview</span><span class="auto">${escapeHtml(draft.artistName)}</span></div>
-            <iframe id="lp-preview" sandbox="allow-same-origin" srcdoc="${escapeAttr(preview)}"
-              style="width:100%;height:720px;border:1px solid #d8e2ee;border-radius:8px;background:#111" title="Landing page preview"></iframe>
+            <iframe id="lp-preview" class="lp-preview-frame" sandbox="allow-same-origin" srcdoc="${escapeAttr(preview)}"
+              title="Landing page preview"></iframe>
           </div>
         </div>
       </section>
@@ -2711,7 +2762,7 @@ function wire() {
   });
   const campaignsSelectAll = document.getElementById('campaigns-select-all');
   if (campaignsSelectAll) campaignsSelectAll.onchange = () => {
-    const visible = listHouseCampaigns().filter((c) => campaignMatchesFilter(c, state.campaignFilter));
+    const visible = visibleCampaigns();
     if (campaignsSelectAll.checked) {
       state.campaignSelectedIds = new Set(visible.map((c) => c.id));
     } else {
@@ -2720,6 +2771,35 @@ function wire() {
     scheduleBatchPersist(state);
     renderApp();
   };
+  const campaignsClearSel = document.getElementById('campaigns-clear-sel');
+  if (campaignsClearSel) campaignsClearSel.onclick = () => {
+    state.campaignSelectedIds = null;
+    scheduleBatchPersist(state);
+    renderApp();
+  };
+  const campaignsSearch = document.getElementById('campaigns-search');
+  if (campaignsSearch) {
+    campaignsSearch.oninput = () => {
+      state.campaignSearch = campaignsSearch.value;
+      const q = state.campaignSearch.trim().toLowerCase();
+      let visible = 0;
+      document.querySelectorAll('.camp-row').forEach((row) => {
+        const hide = !!(q && !(row.dataset.search || '').includes(q));
+        row.hidden = hide;
+        if (!hide) visible += 1;
+      });
+      const empty = document.querySelector('.camp-empty');
+      if (empty) empty.hidden = visible > 0;
+    };
+  }
+  document.querySelectorAll('.camp-more').forEach((el) => {
+    el.addEventListener('toggle', () => {
+      if (!el.open) return;
+      document.querySelectorAll('.camp-more').forEach((other) => {
+        if (other !== el) other.open = false;
+      });
+    });
+  });
   function setRegistryDetail(next) {
     state.regOnboard = false;
     state.regAddCode = false;
